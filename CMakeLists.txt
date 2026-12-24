@@ -9,6 +9,7 @@ add_executable(turtlefx
     src/logo_parser.c
     src/logo_vm.c
     src/renderer.c
+    src/sdf_cpu.c
 )
 
 target_include_directories(turtlefx PRIVATE src)

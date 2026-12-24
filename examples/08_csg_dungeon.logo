@@ -1,0 +1,270 @@
+; Example 8: General Orthogonal 3D CSG & Surface Operators Showcase
+; Zero hardcoded engine presets — everything built by composing small general operators:
+;   - Scoped CSG + Slicing  : `solid`, `carve`, `intersect`, `smooth_carve`, `shell`, `plane`
+;   - Material Volumes      : `paint(blend:)` (colors carved surfaces without changing geometry)
+;   - General Surfaces      : `material surface(rough:, metallic:)` & triplanar `material texture(...)`
+;   - Unified Mesh Assets   : `mesh("relic_pillar", res:) [...]` -> instanced via `model("relic_pillar")`
+;   - Tagging & Frame Ops   : `tag(bits) [...]`, filtered `scene_dist`/`raycast_hit`, `align_up`
+;   - Pure Logo Procedures  : `to make_arch(...)` & `to make_stairs(...)` (no hardcoded C macros!)
+;
+; Controls:
+;   WASD / Arrows : Move explorer orb (walks stairs & ramps, slides along walls, aims surface probe!)
+
+mode 3d
+sky gradient(#0d1424, #261c3d)
+light sun(dir: [-0.55, -0.85, -0.45], color: #ffe4c4, shadows: soft)
+fx bloom(strength: 0.45, radius: 9)
+fx vignette(0.24)
+
+; --- User-defined inline ASCII triplanar surface texture (no hardcoded engine material!) ---
+let grid_tex = """
+MMMMMMMM
+MbbbbbbM
+MbbbbbbM
+MbbbbbbM
+MbbbbbbM
+MbbbbbbM
+MbbbbbbM
+MMMMMMMM
+"""
+
+; --- Reusable Pure-Logo Procedures (built purely from general operators!) ---
+to make_arch(w, h, d, ow, oh)
+  let r = ow * 0.5
+  let jh = max(oh - r, 0.1)
+  solid [
+    box(w, h, d, round: 0.06, anchor: bottom)
+    carve [
+      offset 0 (-0.05) 0 [ box(ow, jh + 0.05, d + 0.6, anchor: bottom) ]
+      offset 0 jh 0      [ pitch 90  cylinder(radius: r, height: d + 0.6) ]
+    ]
+    ; Paint the carved inner arch edges with glowing crimson embers (orthogonal `paint` volume!)
+    paint(blend: 0.10) [
+      material surface(#ff4d3d, rough: 0.35, emissive: 1.6)
+      offset 0 (-0.05) 0 [ box(ow + 0.16, jh + 0.08, d + 0.6, anchor: bottom) ]
+      offset 0 jh 0      [ pitch 90  cylinder(radius: r + 0.08, height: d + 0.6) ]
+    ]
+  ]
+end
+
+to make_stairs(steps, w, h, d)
+  let sh = h / steps
+  let sd = d / steps
+  repeat steps with i [
+    let bh = (i + 1) * sh
+    let lz = -d * 0.5 + (i + 0.5) * sd
+    branch [
+      fd lz
+      box(w, bh, sd + 0.01, round: 0.03, anchor: bottom)
+    ]
+  ]
+end
+
+; --- Bake a Reusable Procedural Prop ONCE into a Cached GPU Mesh Asset! ---
+; Uses 0 live SDF slots when stamped via `model("corner_obelisk")`!
+mesh("corner_obelisk", res: 30) [
+  solid [
+    material surface(#5a527a, rough: 0.65)
+    prism(sides: 6, radius: 0.58, height: 2.6, round: 0.04, anchor: bottom)
+    at 0 2.6 0 [
+      material surface(#e5a93c, rough: 0.25, metallic: 0.8)
+      cone(r0: 0.66, r1: 0.32, height: 0.45, anchor: bottom)
+    ]
+    paint(blend: 0.06) [
+      material surface(#38bdf8)
+      at 0 1.4 0 [ box(2.0, 0.26, 2.0) ]
+    ]
+  ]
+]
+
+let px = 0.0
+let py = 0.45
+let pz = 2.8
+let pface = 180.0
+let beam_t = 6.0
+
+on frame(dt)
+  ; --- 1. Dungeon Arena Floor (tag 1 = solid world) ---
+  tag 1 [
+    at 0 0 0 [
+      material tiles(#36304c, size: 1.5)
+      box(14.0, 0.6, 14.0, anchor: top)
+    ]
+
+    ; --- 2. Pure-Logo Scoped Archway with Glowing `paint` Inner Rim ---
+    at 0 0 -4.2 [
+      material stone(#5b5178, rough: 0.7)
+      make_arch(4.8, 3.6, 1.0, 2.2, 2.5)
+    ]
+
+    ; --- 3. Pure-Logo Staircase (left) + Triplanar-Textured Wedge Ramp (right) ---
+    at -3.4 0 -1.2 [
+      yaw 180
+      material texture(grid_tex, scale: 1.0, tint: #94a3b8, rough: 0.62)
+      make_stairs(6, 2.0, 1.5, 3.2)
+    ]
+    at 3.4 0 -1.2 [
+      yaw 180
+      material texture(grid_tex, scale: 1.0, tint: #94a3b8, rough: 0.62)
+      wedge(w: 2.0, h: 1.5, d: 3.2, round: 0.04, anchor: bottom)
+    ]
+
+    ; --- 4. Pure `shell` + Arbitrary `plane` Slice (hollow open-top stone bastion!) ---
+    at -3.6 0 2.8 [
+      material stone(#61527d, rough: 0.6)
+      solid [
+        shell 0.18 [ box(2.2, 1.3, 2.2, round: 0.06, anchor: bottom) ]
+        intersect [ plane([0, 1, 0], offset: 1.08) ]
+      ]
+    ]
+
+    ; --- 5. Mirrored Hollow Pipe Braziers ---
+    at 0 0 0 [
+      mirror x [
+        at 2.8 0 -3.6 [
+          material surface(#473f63, rough: 0.55, metallic: 0.25)
+          pipe(outer: 0.44, inner: 0.28, height: 0.85, round: 0.03, anchor: bottom)
+        ]
+      ]
+    ]
+
+    ; --- 6. Central Pedestal (tag 2 = relic target) + Metallic Revolved Chalice ---
+    tag 2 [
+      at 0 0 -0.4 [
+        solid [
+          material stone(#4a4263, rough: 0.55)
+          cylinder(radius: 1.25, height: 0.75, round: 0.06, anchor: bottom)
+          smooth_carve 0.16 [
+            at 0 0.85 -0.4 [ sphere(0.68) ]
+          ]
+        ]
+        at 0 0.45 -0.4 [
+          material surface(#f5be41, rough: 0.22, metallic: 0.85)
+          revolve(round: 0.02, anchor: bottom) [
+            pt(0.02, 0.00)
+            pt(0.36, 0.00)
+            pt(0.34, 0.10)
+            pt(0.11, 0.16)
+            pt(0.10, 0.52)
+            pt(0.38, 0.72)
+            pt(0.42, 1.05)
+            pt(0.34, 1.05)
+            pt(0.30, 0.76)
+            pt(0.02, 0.66)
+          ]
+        ]
+      ]
+    ]
+
+    ; --- 7. Intersected Metallic Orb-Cube + Twisted Extruded Star ---
+    at 3.6 0 2.8 [
+      material surface(#38bdf8, rough: 0.24, metallic: 0.55)
+      solid [
+        box(1.5, 1.5, 1.5, anchor: bottom)
+        intersect [
+          at 3.6 0.75 2.8 [ sphere(1.02) ]
+        ]
+      ]
+      at 3.6 1.50 2.8 [
+        material surface(#c084fc, rough: 0.22, metallic: 0.45)
+        twist 1.35 [
+          extrude(height: 1.45, round: 0.03, anchor: bottom) [
+            pt(0.0,  0.52)
+            pt(0.17, 0.17)
+            pt(0.52, 0.0)
+            pt(0.17, -0.17)
+            pt(0.0,  -0.52)
+            pt(-0.17, -0.17)
+            pt(-0.52, 0.0)
+            pt(-0.17, 0.17)
+          ]
+        ]
+      ]
+    ]
+  ]
+
+  ; --- 8. Four Instanced Baked `mesh` Obelisks at Arena Corners (0 SDF slots used!) ---
+  color #ffffff
+  at 0 0 -1.0 [
+    grid(2, 2, 11.2, 8.6) [
+      model("corner_obelisk", scale: 1.0)
+    ]
+  ]
+
+  ; --- 9. Visual-Only Effects (`tag 0` = excluded from collision/raycast automatically!) ---
+  tag 0 [
+    at 0 0 0 [
+      mirror x [
+        at 2.8 0.92 -3.6 [
+          material emissive(#38bdf8, strength: 2.1 + sin(time * 6) * 0.2)
+          sphere(0.24)
+        ]
+      ]
+    ]
+  ]
+
+  ; --- 10. Custom Pure-Logo Physics + Filtered Raycast + `align_up` Surface Probe ---
+  let mx = 0.0
+  let mz = 0.0
+  if key("d") or key("right") [ mx += 1.0 ]
+  if key("a") or key("left")  [ mx -= 1.0 ]
+  if key("s") or key("down")  [ mz += 1.0 ]
+  if key("w") or key("up")    [ mz -= 1.0 ]
+
+  let mlen = sqrt(mx * mx + mz * mz)
+  if mlen > 0.01 [
+    mx = mx / mlen
+    mz = mz / mlen
+    pface = datan2(mx, mz)
+    px += mx * 3.8 * dt
+    pz += mz * 3.8 * dt
+  ]
+
+  px = clamp(px, -6.2, 6.2)
+  pz = clamp(pz, -6.2, 6.2)
+  py -= 6.5 * dt
+
+  let orb_r = 0.36
+  repeat 4 [
+    let h = scene_hit(px, py, pz, mask: 3)
+    if h[0] < orb_r [
+      let pen = orb_r - h[0]
+      px += h[1] * pen
+      py += h[2] * pen
+      pz += h[3] * pen
+    ]
+  ]
+
+  ; Raycast forward against tagged world & relics (`mask: 3`, ignores `tag 0` visuals!)
+  let fx = dsin(pface)
+  let fz = dcos(pface)
+  let rhit = raycast_hit([px + fx * 0.42, py, pz + fz * 0.42], [fx, 0, fz], max_dist: 8.0, mask: 3)
+  beam_t = rhit[3]
+  let blen = 3.0
+  if rhit[3] > 0 [ blen = min(rhit[3], 3.0) ]
+
+  tag 0 [
+    at px py pz [
+      material emissive(#fbbf24, strength: 2.2)
+      sphere(orb_r * 0.82)
+      yaw (-pface)
+      material emissive(#f43f5e, strength: 1.9)
+      round_cone(length: blen, r0: 0.055, r1: 0.022)
+    ]
+    ; Snap a glowing target ring flush & perpendicular onto ANY hit surface via `align_up`!
+    if rhit[3] > 0 [
+      at rhit[0] rhit[1] rhit[2] [
+        align_up(rhit[4], rhit[5], rhit[6])
+        material emissive(#2ee68a, strength: 2.0)
+        torus(0.22, 0.035)
+      ]
+    ]
+  ]
+
+  let cam_ang = sin(time * 0.25) * 0.35
+  camera(
+    pos: [px * 0.35 + sin(cam_ang) * 11.5, 8.6, pz * 0.35 + cos(cam_ang) * 11.5],
+    look: [px * 0.25, 1.2, pz * 0.25 - 0.8],
+    fov: 38
+  )
+end

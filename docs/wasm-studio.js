@@ -42,6 +42,18 @@
       label: "7. Hades Courtyard",
       file: "examples/07_hades_courtyard.logo",
       hint: "Click canvas · WASD/Arrows: Move · Space: 3-Hit Sword Slash · Shift: Dash · E: Cast · Try Slow-Mo Debug!"
+    },
+    {
+      idx: 7,
+      label: "8. CSG Dungeon",
+      file: "examples/08_csg_dungeon.logo",
+      hint: "Click canvas · WASD/Arrows: Move explorer orb (live SDF collision + raycast align_up probe + baked mesh obelisks with shadow maps)"
+    },
+    {
+      idx: 8,
+      label: "9. Advanced Ops",
+      file: "examples/09_advanced_operators.logo",
+      hint: "domain(repeat/radial/scale) + loft + inline sdf_shader/material_shader + shadow-mapped baked mesh + mesh_raycast · Try Slow-Mo Debug to see BVH bounds & ray hit normals!"
     }
   ];
 
@@ -60,7 +72,7 @@
 
   const params = new URLSearchParams(window.location.search);
   const paramDemo = parseInt(params.get("demo") || "7", 10);
-  let activeIdx = isNaN(paramDemo) ? 6 : Math.max(0, Math.min(6, paramDemo - 1));
+  let activeIdx = isNaN(paramDemo) ? 6 : Math.max(0, Math.min(EXAMPLES.length - 1, paramDemo - 1));
   let debugActive = params.get("debug") === "1" || params.get("debug") === "true";
   let wasmReady = false;
 

@@ -19,6 +19,7 @@
 #define LOGO_MAX_STACK      64
 #define LOGO_MAX_TURTLE_STK 64
 #define LOGO_MAX_FILL_PTS   128
+#define LOGO_MAX_PROFILE_PTS 64
 
 #define LOGO_MAX_ACTOR_DEFS   32
 #define LOGO_MAX_ACTOR_FIELDS 12
@@ -26,11 +27,16 @@
 #define LOGO_MAX_MSG_ARGS     6
 #define LOGO_MAX_MESSAGES     256
 
-#define SCENE_MAX_2D_PRIMS  1024
-#define SCENE_MAX_3D_PRIMS  256
-#define SCENE_MAX_SPRITES   128
-#define SCENE_MAX_MODELS    64
-#define SCENE_MAX_DEBUG_MSGS 32
+#define SCENE_MAX_2D_PRIMS     1024
+#define SCENE_MAX_3D_PRIMS     512
+#define SCENE_MAX_POLY_PTS     1024
+#define SCENE_MAX_MAT_TEXTURES 8
+#define LOGO_MAX_BAKED_MESHES  16
+#define LOGO_MAX_LOFT_SECTIONS 24
+#define SCENE_MAX_SPRITES      128
+#define SCENE_MAX_MODELS       64
+#define SCENE_MAX_DEBUG_MSGS   32
+#define SCENE_MAX_DEBUG_PROBES 32
 
 /* ----------------------------------------------------------------------------
  *  Rendering Modes, Palettes, Primitives, FX
@@ -67,8 +73,17 @@ typedef enum {
     PRIM3D_CAPSULE = 2,
     PRIM3D_BOX = 3,
     PRIM3D_CYLINDER = 4,
-    PRIM3D_CONE = 5,
-    PRIM3D_TORUS = 6
+    PRIM3D_CONE = 5,        /* p0=r0 (bottom), p1=height, p2=r1 (top, 0=pointed) */
+    PRIM3D_TORUS = 6,
+    PRIM3D_PIPE = 7,        /* p0=r_out, p1=r_in, p2=half_height */
+    PRIM3D_WEDGE = 8,       /* p0=hx, p1=hy, p2=hz (slopes up along +Z) */
+    PRIM3D_PRISM = 9,       /* p0=radius, p1=half_height, p2=sides */
+    PRIM3D_ROUND_CONE = 10, /* p0=length (along fwd), p1=r0, p2=r1 */
+    PRIM3D_EXTRUDE = 11,    /* p0=half_height, p1=poly_start, p2=poly_count */
+    PRIM3D_REVOLVE = 12,    /* p0=radial_offset, p1=poly_start, p2=poly_count */
+    PRIM3D_PLANE = 13,      /* p0=nx, p1=ny, p2=nz (local normal), extra=offset */
+    PRIM3D_LOFT_SEG = 14,   /* p0=length (along fwd), p1=polyA_start, p2=polyB_start, p3=poly_count */
+    PRIM3D_CUSTOM_SDF = 15  /* p0..p3=user params, custom_id=shape id for userSDF() */
 } Prim3DType;
 
 typedef enum {
@@ -76,14 +91,29 @@ typedef enum {
     MAT3D_GLOSSY = 1,
     MAT3D_EMISSIVE = 2,
     MAT3D_STONE = 3,
-    MAT3D_TILES = 4
+    MAT3D_TILES = 4,
+    MAT3D_SURFACE = 5,      /* General PBR-lite surface: rough, metallic, emissive, triplanar texture */
+    MAT3D_CUSTOM = 6        /* Inline GLSL material_shader userMaterial() */
 } Mat3DType;
 
 typedef enum {
     OP3D_UNION = 0,
     OP3D_SMOOTH_UNION = 1,
-    OP3D_CARVE = 2
+    OP3D_CARVE = 2,
+    OP3D_INTERSECT = 3,
+    OP3D_SMOOTH_CARVE = 4,
+    OP3D_SMOOTH_INTERSECT = 5,
+    OP3D_GROUP_PUSH = 6,
+    OP3D_GROUP_POP = 7,
+    OP3D_SHELL = 8,
+    OP3D_PAINT = 9          /* Geometry-preserving material/color override volume */
 } Op3DType;
+
+typedef enum {
+    ANCHOR_CENTER = 0,
+    ANCHOR_BOTTOM = 1,
+    ANCHOR_TOP = 2
+} Anchor3D;
 
 typedef struct {
     int type;       /* Prim2DType */
@@ -94,6 +124,8 @@ typedef struct {
     float r, g, b, a;
     float glow;
     int blend;      /* BlendModeKind */
+    float smooth_k; /* 2D CSG smooth/paint blend radius */
+    int op_type;    /* Op3DType (0=normal/union, 1..9=2D CSG ops & group push/pop) */
     int draw_seq;   /* Monotonic turtle draw order within frame (for -debug) */
     int actor_id;   /* 0 = world/top-level, >0 = ActorInstance.handle */
     char actor_name[24];
@@ -110,6 +142,25 @@ typedef struct {
     float mat_param;/* Glossiness or emissive strength */
     float smooth_k;
     int op_type;    /* Op3DType */
+    float round_r;  /* Bevel/rounding radius (r5.x) */
+    float twist_k;  /* Local Y-axis twist radians/unit (r5.y) */
+    float bend_k;   /* Local X/Y bend curvature (r5.z) */
+    float extra;    /* Extra op parameter, e.g. plane offset (r5.w) */
+    float metallic; /* General surface metallic [0..1] (r6.x) */
+    float tex_slot; /* Material atlas slot [0..7], or -1 for untextured (r6.y) */
+    float tex_scale;/* Triplanar texture scale (r6.z) */
+    float emissive; /* Surface self-illumination strength (r6.w) */
+    /* General domain(...) coordinate-space operator fields (r7..r10) */
+    float rep_x, rep_y, rep_z;       /* Repetition spacing (r7.xyz) */
+    float rep_radial;                /* Radial sector count around local Y (r7.w) */
+    float rep_cx, rep_cy, rep_cz;    /* Finite repeat counts; 0=infinite (r8.xyz) */
+    float dom_flags;                 /* Mirror bitmask: bit0=X, bit1=Y, bit2=Z (r8.w) */
+    float scale_x, scale_y, scale_z; /* Non-uniform domain scale, default 1,1,1 (r9.xyz) */
+    float p3;                        /* 4th param (loft count / custom_sdf p3) (r9.w) */
+    float radial_r;                  /* Radial ring radius offset (r10.x) */
+    float custom_id;                 /* Custom SDF or custom material ID (r10.y) */
+    float mat_p0, mat_p1;            /* Extra material_shader params (r10.zw) */
+    int tag;        /* User-defined collision/query bitmask (default 1, 0=skip) */
     int draw_seq;   /* Monotonic turtle draw order within frame (for -debug) */
     int actor_id;
     char actor_name[24];
@@ -141,6 +192,37 @@ typedef struct {
     int actor_id;
     char actor_name[24];
 } PrimModel;
+
+typedef struct {
+    char path[256];
+    const char *inline_art;
+} MatTextureDesc;
+
+typedef struct {
+    char name[64];
+    uint64_t content_hash;
+    uint32_t version;
+    float *positions;       /* 3 floats per vertex */
+    float *normals;         /* 3 floats per vertex */
+    unsigned char *colors;  /* 4 bytes RGBA per vertex */
+    int *indices;           /* 3 ints per triangle */
+    int vert_count;
+    int tri_count;
+} BakedMeshAsset;
+
+typedef struct {
+    BakedMeshAsset items[LOGO_MAX_BAKED_MESHES];
+    int count;
+} BakedMeshBank;
+
+typedef struct {
+    int kind; /* 0 = raycast, 1 = scene_hit point probe, 2 = mesh_raycast */
+    float ox, oy, oz;
+    float hx, hy, hz;
+    float nx, ny, nz;
+    bool hit;
+    int tag;
+} DebugProbeEvent;
 
 typedef struct {
     float sx, sy, sz;
@@ -187,6 +269,10 @@ typedef struct {
     const char *custom_shader_code;
     float custom_params[4];
 
+    /* Optional inline GLSL hooks spliced into 3D raymarcher (`sdf_shader` & `material_shader`) */
+    const char *sdf_shader_code;
+    const char *mat_shader_code;
+
     /* 3D Camera & Light */
     float cam_pos[3];
     float cam_look[3];
@@ -203,6 +289,14 @@ typedef struct {
     Prim3D prims3d[SCENE_MAX_3D_PRIMS];
     int prim3d_count;
 
+    float poly_pts[SCENE_MAX_POLY_PTS * 2]; /* (x, y) pairs for 3D extrude/revolve profiles */
+    int poly_pt_count;
+
+    MatTextureDesc mat_textures[SCENE_MAX_MAT_TEXTURES];
+    int mat_texture_count;
+
+    const BakedMeshBank *baked_meshes; /* Owned by LogoVM */
+
     PrimSprite sprites[SCENE_MAX_SPRITES];
     int sprite_count;
 
@@ -211,11 +305,13 @@ typedef struct {
 
     int total_draw_ops; /* Total ordered draw commands emitted this frame */
 
-    /* Actor debug telemetry (populated every frame for -debug inspector) */
+    /* Actor & query debug telemetry (populated every frame for -debug inspector) */
     int live_actor_count;
     int frame_msg_count;
     DebugMsgEvent debug_msgs[SCENE_MAX_DEBUG_MSGS];
     int debug_msg_count;
+    DebugProbeEvent debug_probes[SCENE_MAX_DEBUG_PROBES];
+    int debug_probe_count;
 } SceneIR;
 
 /* ----------------------------------------------------------------------------
@@ -460,8 +556,25 @@ typedef struct {
 
     int mat_type;
     float mat_param;
+    float metallic;
+    int tex_slot;
+    float tex_scale;
+    float emissive;
+    float mat_custom_id;
+    float mat_p0, mat_p1;
     float smooth_k;
     int op_type;
+    float twist_k;
+    float bend_k;
+    /* General domain(...) state */
+    float rep_x, rep_y, rep_z;
+    float rep_cx, rep_cy, rep_cz;
+    float rep_radial;
+    float radial_r;
+    int dom_mirror;
+    float scale_x, scale_y, scale_z;
+    int anchor; /* Anchor3D */
+    int tag;    /* User-defined collision/query bitmask (default 1) */
 } TurtleState;
 
 typedef struct {
@@ -525,6 +638,23 @@ typedef struct {
     float fill_y[LOGO_MAX_FILL_PTS];
     int fill_count;
 
+    /* Active 2D profile recording for 3D extrude / revolve / loft section */
+    bool recording_profile;
+    float prof_x[LOGO_MAX_PROFILE_PTS];
+    float prof_y[LOGO_MAX_PROFILE_PTS];
+    int prof_count;
+    float prof_tx, prof_ty, prof_heading;
+
+    /* Active loft recording (`loft [ section [...] ... ]`) */
+    bool recording_loft;
+    int loft_count;
+    float loft_pos[LOGO_MAX_LOFT_SECTIONS][3];
+    float loft_fwd[LOGO_MAX_LOFT_SECTIONS][3];
+    float loft_up[LOGO_MAX_LOFT_SECTIONS][3];
+    float loft_pts_x[LOGO_MAX_LOFT_SECTIONS][LOGO_MAX_PROFILE_PTS];
+    float loft_pts_y[LOGO_MAX_LOFT_SECTIONS][LOGO_MAX_PROFILE_PTS];
+    int loft_pt_counts[LOGO_MAX_LOFT_SECTIONS];
+
     /* Frame timing */
     double time;
     double dt;
@@ -533,6 +663,7 @@ typedef struct {
     /* Persistent mode/FX settings configured at init */
     SceneIR base_scene;
     SceneIR scene;
+    BakedMeshBank baked_meshes;
 
     char error[LOGO_MAX_ERR];
     bool has_error;
@@ -545,6 +676,7 @@ void logo_program_free(LogoProgram *prog);
 
 /* VM API */
 void logo_vm_init(LogoVM *vm, LogoProgram *prog);
+void logo_vm_free(LogoVM *vm);
 void logo_vm_run_init(LogoVM *vm, LogoHostInput input);
 void logo_vm_run_frame(LogoVM *vm, double time, double dt, LogoHostInput input);
 

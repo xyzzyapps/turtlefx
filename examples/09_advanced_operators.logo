@@ -1,0 +1,217 @@
+; ============================================================================
+;  Example 9: General Operators Showcase (Domain, Loft, Inline GLSL, Mesh Ray)
+;  Demonstrates all 7 orthogonal operators working together:
+;   - domain(repeat:, count:, radial:, radius:, scale:, mirror:) in 1 prim slot
+;   - loft [ section [...] ... ] smooth multi-profile 3D cross-section sweep
+;   - Inline GLSL sdf_shader & material_shader (custom_sdf + material custom)
+;   - Baked Surface Nets mesh("id") + shared directional shadow map
+;   - Live mesh_raycast + SDF raycast_hit probes (press F5 / -debug to inspect!)
+; ============================================================================
+
+mode 3d
+
+sky gradient(#1b2a4a, #0a101f)
+light sun(dir: [-0.55, -0.82, -0.45], color: #fff2dc, shadows: soft)
+fx bloom(strength: 0.42, radius: 8)
+fx fog(color: #121c33, near: 19, far: 46)
+fx vignette(0.22)
+
+; --- Inline GLSL 3D SDF hook: exact octahedron crystal with animated surface ripple ---
+sdf_shader """
+float userSDF(vec3 p, vec4 params, int id) {
+    float s = max(params.x, 0.5);
+    vec3 q = abs(p);
+    float d = (q.x + q.y + q.z - s) * 0.57735027;
+    if (id == 1) {
+        float g = sin(p.x * 5.2 + uTime * 2.0) * sin(p.y * 5.2 - uTime * 1.4) * sin(p.z * 5.2);
+        d = (d + g * params.y) * 0.80;
+    }
+    return d;
+}
+"""
+
+; --- Inline GLSL 3D Material hook: animated iridescent energy bands + HDR glow veins ---
+material_shader """
+vec3 userMaterial(vec3 pos, vec3 nor, vec3 baseCol, vec4 params, int id) {
+    float freq = max(params.x, 2.5);
+    float w = 0.5 + 0.5 * sin(pos.y * freq - uTime * 3.2 + fbm3(pos * 2.4) * 3.2);
+    float vein = smoothstep(0.78, 0.96, w);
+    float rim = clamp(1.0 - abs(nor.y), 0.0, 1.0);
+    vec3 tint = mix(baseCol, vec3(0.15, 0.82, 1.0), rim * 0.55);
+    return tint * (0.72 + 0.35 * w) + vec3(0.30, 1.30, 1.85) * vein * max(params.y, 0.5);
+}
+"""
+
+; --- Bake a carved & vertex-colored CSG relic once via Surface Nets ---
+mesh("rune_relic", res: 36) [
+  solid [
+    material surface(#e8bc66, rough: 0.28, metallic: 0.60)
+    box(1.55, 1.55, 1.55, round: 0.14)
+    carve [
+      sphere(0.76)
+      cylinder(radius: 0.36, height: 2.2)
+      pitch 90
+      cylinder(radius: 0.36, height: 2.2)
+      yaw 90
+      cylinder(radius: 0.36, height: 2.2)
+    ]
+    paint(blend: 0.06) [
+      material surface(#28d4ff, rough: 0.22, metallic: 0.25)
+      box(2.0, 0.28, 2.0)
+    ]
+  ]
+]
+
+let probe_t_mesh = -1.0
+let probe_t_sdf  = -1.0
+let probe_yaw    = 0.0
+
+to draw_regular_poly(sides, rad, rot_deg)
+  let step = 360.0 / sides
+  let i = 0
+  repeat sides [
+    let ang = rot_deg + i * step
+    pt(dcos(ang) * rad, dsin(ang) * rad)
+    i = i + 1
+  ]
+end
+
+to draw_star_profile(points, r_out, r_in, rot_deg)
+  let n = points * 2
+  let step = 360.0 / n
+  let i = 0
+  repeat n [
+    let r = r_out
+    if i % 2 == 1 [ r = r_in ]
+    let ang = rot_deg + i * step
+    pt(dcos(ang) * r, dsin(ang) * r)
+    i = i + 1
+  ]
+end
+
+on frame(dt)
+  if key_down("left")  [ probe_yaw = probe_yaw - 45.0 * dt ]
+  if key_down("right") [ probe_yaw = probe_yaw + 45.0 * dt ]
+
+  let cam_x = sin(time * 0.22 + probe_yaw * 0.02) * 1.6
+  camera(pos: [cam_x, 6.6, 12.6], look: [0.0, 1.4, 0.4], fov: 44)
+
+  ; 1. Flagstone Courtyard Floor
+  at 0 0 0 [
+    material tiles(#343c52, size: 1.8)
+    box(24, 0.8, 24, anchor: top)
+  ]
+
+  ; 2. Back Colonnade: 7 Pillars + Cornice in just 2 GPU primitive slots via domain(repeat:, count:)!
+  at 0 0 -4.8 [
+    solid [
+      material stone(#7a859e, rough: 0.62)
+      domain(repeat: [2.3, 0, 0], count: [7, 0, 0]) [
+        prism(8, radius: 0.44, height: 3.8, anchor: bottom, round: 0.03)
+      ]
+      at 0 3.8 -4.8 [
+        material surface(#58627a, rough: 0.45, metallic: 0.15)
+        box(16.2, 0.55, 1.25, anchor: bottom, round: 0.05)
+      ]
+    ]
+  ]
+
+  ; 3. Mechanical Radial Gear (10 teeth in 1 GPU primitive slot via domain(radial:, radius:))
+  at -4.1 1.75 1.2 [
+    pitch 90
+    yaw (time * 28.0)
+    solid [
+      material surface(#d99848, rough: 0.26, metallic: 0.85)
+      pipe(outer: 1.15, inner: 0.46, height: 0.42, round: 0.04)
+      domain(radial: 10, radius: 1.26) [
+        box(0.36, 0.36, 0.22, round: 0.03)
+      ]
+      paint [
+        material surface(#49556e, rough: 0.35, metallic: 0.9)
+        cylinder(radius: 0.72, height: 0.50)
+      ]
+    ]
+  ]
+  at -4.1 0.0 1.2 [
+    material stone(#5d657a, rough: 0.55)
+    box(1.5, 0.45, 1.2, anchor: bottom, round: 0.04)
+  ]
+
+  ; 4. General Multi-Section LOFT Spire (Square -> Rotated Octagon -> 6-Point Star)
+  at -1.35 0.0 1.6 [
+    solid [
+      material surface(#e8bd63, rough: 0.22, metallic: 0.80)
+      pitch 90
+      loft(round: 0.04) [
+        section [ draw_regular_poly(4, 0.92, 45) ]
+        fd 1.35
+        section [ draw_regular_poly(8, 0.44, 22.5) ]
+        fd 1.45
+        section [ draw_star_profile(6, 0.98, 0.48, time * 18.0) ]
+      ]
+    ]
+  ]
+
+  ; 5. Inline GLSL Custom SDF Crystal + Custom Material Shader floating over carved plinth
+  at 1.55 0.0 1.5 [
+    solid [
+      material stone(#555f78, rough: 0.55)
+      cylinder(radius: 1.05, height: 0.55, anchor: bottom, round: 0.05)
+      carve [
+        at 1.55 0.55 1.5 [ cylinder(radius: 0.72, height: 0.30) ]
+      ]
+    ]
+  ]
+  let float_y = 2.05 + sin(time * 2.2) * 0.16
+  at 1.55 float_y 1.5 [
+    yaw (time * 32.0)
+    material custom(id: 0, color: #2868c8, p0: 5.5, p1: 0.85)
+    domain(scale: [0.95, 1.35, 0.95]) [
+      custom_sdf(id: 1, p0: 1.05, p1: 0.08, round: 0.03)
+    ]
+  ]
+
+  ; 6. Baked Surface Nets Mesh with Shared Directional Shadow Map
+  at 4.35 0.0 1.35 [
+    material surface(#3b4358, rough: 0.42, metallic: 0.35)
+    cylinder(radius: 1.10, height: 0.16, anchor: bottom, round: 0.03)
+  ]
+  color #ffffff
+  at 4.35 0.98 1.35 [
+    yaw (time * 22.0)
+    model("rune_relic", scale: 1.05)
+  ]
+
+  ; 7. Live Unified Queries: mesh_raycast -> baked relic + raycast_hit -> loft spire
+  ;    (Visible as glowing beams AND in F5 -debug mode with normals & BVH bounds!)
+  let py = 1.46 + sin(time * 1.8) * 0.14
+  let mhit = mesh_raycast([4.35, py, 4.4], [0, 0, -1], max_dist: 8.0)
+  probe_t_mesh = mhit[3]
+  tag 0 [
+    if probe_t_mesh > 0.0 [
+      material emissive(#ff48b0, strength: 2.2)
+      at 4.35 py 4.4 [
+        orient([0, 0, -1], [0, 1, 0])
+        capsule(length: probe_t_mesh, radius: 0.035)
+      ]
+      at mhit[0] mhit[1] mhit[2] [
+        sphere(0.09)
+      ]
+    ]
+  ]
+
+  let shit = raycast_hit([-1.35, 1.35, 4.4], [0, 0, -1], max_dist: 8.0, mask: 1)
+  probe_t_sdf = shit[3]
+  tag 0 [
+    if probe_t_sdf > 0.0 [
+      material emissive(#38e8ff, strength: 2.2)
+      at -1.35 1.35 4.4 [
+        orient([0, 0, -1], [0, 1, 0])
+        capsule(length: probe_t_sdf, radius: 0.035)
+      ]
+      at shit[0] shit[1] shit[2] [
+        sphere(0.09)
+      ]
+    ]
+  ]
+end

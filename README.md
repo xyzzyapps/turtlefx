@@ -7,14 +7,20 @@ A lightweight **C11 + raylib 5.5** game renderer scripted in a **modern Logo dia
 
 ![TurtleFX Showcase](assets/screenshot.png)
 
+| Scoped 3D CSG, Surface Nets Meshes & Shadows (`08_csg_dungeon.logo`) | `domain`, `loft`, Inline GLSL & `mesh_raycast` (`09_advanced_operators.logo`) |
+|---|---|
+| ![CSG Dungeon](docs/assets/csg_dungeon.png) | ![Advanced Operators](docs/assets/advanced_operators.png) |
+
+![TurtleFX -debug BVH Bounding Spheres and Live Raycast Probes](docs/assets/debug_probes.png)
+
 ---
 
 ## Highlights
 
 - **4 Rendering Styles, Zero GLSL Written by the User**
   1. **Retro Pixel (`mode retro(320, 180)`)** — Integer-snapped pixel turtle, ear-clipped concave polygon fills, indexed palettes (`pico8`, `gameboy`, `cga`, `sunset`), and CRT barrel/scanline shaders.
-  2. **Modern 2D (`mode 2d`)** — Resolution-independent 2D Signed Distance Field strokes & shapes, exponential neon glow halos, additive blending, and 2-pass separable Gaussian bloom.
-  3. **3D Raymarching + Native Raylib Meshes & 2.5D Sprites (`mode 3d`)** — Full 3D orthonormal turtle frame (`pitch`, `yaw`, `roll`), 3D SDF primitives (`sphere`, `capsule`, `box`, `cylinder`, `cone`, `torus`), procedural `stone` & `tiles` materials, polynomial smooth blending (`smooth`), boolean subtraction (`carve`), soft shadows, dynamic emissive bounce lights — depth-composited cleanly with native raylib **`.obj` / `.glb` 3D models** (`model(...)`) and **2.5D pixel-art billboard sprites** (`sprite(...)`, supporting `.png` sheets or inline `"""..."""` ASCII art).
+  2. **Modern 2D (`mode 2d`)** — Resolution-independent 2D Signed Distance Field strokes, shapes, and scoped 2D CSG (`solid`, `carve`, `intersect`, `smooth`, `smooth_carve`, `smooth_intersect`, `shell`, `paint`), exponential neon glow halos, additive blending, and 2-pass separable Gaussian bloom.
+  3. **3D Raymarching, Orthogonal CSG, Inline GLSL Hooks, Surface Nets Meshes & 2.5D Sprites (`mode 3d`)** — Full 3D orthonormal turtle frame (`pitch`, `yaw`, `roll`, `orient`, `align_up`), up to 512 analytical 3D SDF primitives (`sphere`, `capsule`, `box`, `cylinder`, `cone` frustum, `torus`, `pipe`, `wedge`, `prism`, `round_cone`, `plane`, 2D→3D `extrude`, `revolve`, & multi-section `loft [ section [...] ... ]`, plus `round:` bevels), GPU `domain(repeat:, count:, radial:, radius:, scale:, mirror:, twist:, bend:)` coordinate-space transforms in 1 primitive slot, scoped CSG groups (`solid` with automatic GPU bounding-sphere culling, `carve`, `intersect`, `smooth`, `smooth_carve`, `smooth_intersect`, `shell`, `paint`), general PBR `surface` + triplanar `texture` materials (`.png` or inline `"""..."""` ASCII art), inline GLSL `sdf_shader` (`custom_sdf`) & `material_shader` (`material custom`) hooks, unified CPU SDF & triangle queries (`tag`, `scene_dist`, `scene_hit`, `raycast_hit`, `mesh_raycast`), Surface Nets `mesh("id") [...]` baking & `.obj`/`.stl`/`.glb` export, shared directional shadow mapping + soft SDF shadows, dynamic emissive bounce lights — depth-composited cleanly with native raylib **`.obj` / `.glb` 3D models** (`model(...)`) and **2.5D pixel-art billboard sprites** (`sprite(...)`).
   4. **Cross-Mode Post-FX** — Route any 2D or 3D Logo scene through `fx retro(...)`, 4×4 Bayer ordered dithering, distance fog, bloom, CRT curvature, and vignette in two lines of Logo.
 - **Live Hot-Reloading** — Edit and save any `.logo` script while the engine is running to update the scene instantaneously with on-screen syntax/runtime error overlays.
 
@@ -30,12 +36,13 @@ cmake --build build
 .\build\turtlefx.exe
 ```
 
-Run a specific `.logo` script, launch the **slow-motion visual turtle debugger** (`-debug`), or run the headless test suite:
+Run a specific `.logo` script, launch the **slow-motion visual turtle debugger** (`-debug`), export a 3D SDF scene to `.obj` / `.stl` / `.glb` (`--export`), or run the headless test suite:
 
 ```powershell
-.\build\turtlefx.exe examples\03_3d_crystal_tree.logo
-.\build\turtlefx.exe -debug examples\02_neon_2d.logo
+.\build\turtlefx.exe examples\09_advanced_operators.logo
+.\build\turtlefx.exe -debug examples\09_advanced_operators.logo
 .\build\turtlefx.exe -debug --speed 0.1 examples\07_hades_courtyard.logo
+.\build\turtlefx.exe --export examples\09_advanced_operators.logo out.glb --res 48
 .\build\turtlefx.exe --verify
 ```
 
@@ -45,10 +52,10 @@ Run a specific `.logo` script, launch the **slow-motion visual turtle debugger**
 
 | Key | Action |
 |---|---|
-| `1` – `7` | Switch live between built-in examples (`Retro Arcade`, `Neon 2D`, `3D Crystal Tree`, `Retro 3D`, `Custom GLSL Shader`, `Actor Swarm`, `Hades Isometric 3D`) |
-| `WASD` / `Arrows` | Move (`01_retro_arcade`, `06_actor_swarm`, `07_hades_courtyard` isometric) |
+| `1` – `9` | Switch live between built-in examples (`Retro Arcade`, `Neon 2D`, `3D Crystal Tree`, `Retro 3D`, `Custom GLSL Shader`, `Actor Swarm`, `Hades Isometric 3D`, `CSG Dungeon`, `Advanced Operators`) |
+| `WASD` / `Arrows` | Move / Orbit (`01_retro_arcade`, `06_actor_swarm`, `07_hades_courtyard` isometric, `08_csg_dungeon` SDF physics, `09_advanced_operators`) |
 | `Space` / `Shift` / `E` | Fire / 3-Hit Sword Slash (`Space`), Fiery Dash (`Shift`), Bloodstone Cast (`E`) |
-| `F5` (or `-debug` flag) | Toggle **Slow-Motion Turtle & Actor Debugger** (live turtle reticle with actor owner tags, analog/digital simulated clock, actor/message counters, and visual `send`/`broadcast` message arrows) |
+| `F5` (or `-debug` flag) | Toggle **Slow-Motion Turtle, Actor & Query Debugger** (live turtle reticle with actor owner tags, analog/digital simulated clock, `send`/`broadcast` message arrows, `solid [...]` BVH bounding spheres, and `raycast` / `mesh_raycast` / `scene_hit` probe beams & normals) |
 | `Tab` · `,` / `.` · `N` · `-` / `+` · `Backspace` | In Debug Mode: Pause/Resume clock, step 1 turtle op back/forward, step +1 frame, adjust speed, replay frame from step 0 |
 | `R` | Reload active `.logo` script manually (also auto hot-reloads on file save) |
 | `H` | Toggle HUD overlay |
@@ -82,9 +89,10 @@ end
 - **Modes & Shaders**: `mode retro(w, h) | 2d | 3d`, `palette pico8 | gameboy | cga | sunset`, `fx crt(...)`, `fx bloom(...)`, `fx retro(...)`, `fx fog(...)`, `fx vignette(...)`, `fx shader("my.fs", amount: ..., speed: ...)`
 - **Actors & Messaging**: `actor name ... end`, `spawn [N] name [here] [with i] [...]`, `despawn`, `send target msg(...)`, `broadcast name msg(...)`, `find_nearest(name, radius: R)`, `count_actors(name)`, `look_at target`, `distance(target)`
 - **Audio (WAV)**: `play("examples/sfx/laser.wav", volume: 0.6, pitch: 1.0)`
-- **2D / Retro Turtle**: `fd`, `bk`, `rt`, `lt`, `pu`, `pd`, `dot`, `circle`, `rect`, `fill [ ... ]`, `color`, `pen_width`, `glow`, `blend add | alpha`
-- **3D Turtle, SDFs, Sprites & Models**: `pitch`, `yaw`, `roll`, `sphere`, `capsule`, `box`, `cylinder`, `cone`, `torus`, `material matte | glossy | emissive | stone | tiles(...)`, `smooth k [ ... ]`, `carve [ ... ]`, `sprite(path_or_ascii, cols:, rows:, frame:, flip_x:, size:, tint:)`, `model("prop.obj" | "prop.glb", scale:, wireframe:, tint:)`, `light sun(...)`, `camera(...)`
-- **Scoped Transforms**: `branch [ ... ]`, `at x y [ ... ]`, `at x y z [ ... ]`, `offset x y [ ... ]`
+- **2D / Retro Turtle & 2D CSG**: `fd`, `bk`, `rt`, `lt`, `pu`, `pd`, `dot`, `circle`, `rect`, `fill [ ... ]`, `solid [...]`, `carve [...]`, `intersect [...]`, `smooth k [...]`, `smooth_carve k [...]`, `smooth_intersect k [...]`, `shell t [...]`, `paint(blend:) [...]`, `color`, `pen_width`, `glow`, `blend add | alpha`
+- **3D Turtle, CSG, Profiles, Lofts, Domains, Inline GLSL & Assets**: `pitch`, `yaw`, `roll`, `orient(fwd, up)`, `align_up(nx, ny, nz)`, `anchor bottom|top|center`, `sphere`, `capsule`, `box`, `cylinder`, `cone(r0, r1, h)`, `torus`, `pipe`, `wedge`, `prism`, `round_cone`, `plane`, `extrude(h) [...]`, `revolve [...]`, `loft [ section [...] ... ]` (`pt(x, y)`), `custom_sdf(id, p0..p3)`, `round:`, `domain(repeat:, count:, radial:, radius:, scale:, mirror:, twist:, bend:) [...]`, `sdf_shader """..."""`, `material_shader """..."""`, `material surface(...) | texture(...) | custom(id, color, p0..p3) | matte | glossy | emissive | stone | tiles(...)`, `solid [...]`, `smooth k [...]`, `carve [...]`, `intersect [...]`, `smooth_carve k [...]`, `smooth_intersect k [...]`, `shell t [...]`, `paint(blend:) [...]`, `twist k [...]`, `bend k [...]`, `mesh("id", res:) [...]`, `export_mesh("out.obj" | "out.stl" | "out.glb")`, `sprite(...)`, `model(...)`, `light sun(...)`, `camera(...)`
+- **3D SDF & Mesh Physics Queries**: `tag(bits) [...]`, `scene_dist(x, y, z, mask:)`, `scene_normal(x, y, z, mask:)`, `scene_hit(x, y, z, mask:)`, `raycast(origin, dir, max_dist:, mask:)`, `raycast_hit(...)`, `mesh_raycast([name_or_path,] origin, dir, max_dist:)`
+- **Scoped Transforms & Patterns**: `branch [...]`, `at x y [z] [...]`, `offset x y [z] [...]`, `mirror x|y|z [...]`, `grid(nx, nz, dx, dz) [...]`, `polar(n, radius) [...]`
 - **State & Control Flow**: `let x = 0`, `let arr = [1, 1, 1]`, `arr[i]`, `"""multiline string"""`, `if ... [ ... ] else [ ... ]`, `repeat N with i [ ... ]`, `while ... [ ... ]`, `to name(...) ... end`, `on frame(dt) ... end`
 
 ---
@@ -96,8 +104,9 @@ end
 ```
 
 - **`src/logo_parser.c`** — Lexer and recursive-descent AST parser supporting chained bare commands, `[ ... ]` scoped blocks, list indexing, and named shader parameters.
-- **`src/logo_vm.c`** — Executes scripts each frame, maintains 2D/3D orthonormal turtle state, ear-clips concave `fill` polygons, and emits flat `Prim2D` / `Prim3D` buffers.
-- **`src/renderer.c` & `src/shaders.h`** — Uploads primitives via `RGBA32F` floating-point textures (`texelFetch`) into hidden OpenGL 3.3 SDF, raymarching, bloom, and post-FX shaders.
+- **`src/logo_vm.c`** — Executes scripts each frame, maintains 2D/3D orthonormal turtle state, ear-clips concave `fill` polygons, builds scoped CSG bounding spheres, and emits flat `Prim2D` / `Prim3D` / baked `Mesh` buffers.
+- **`src/sdf_cpu.c`** — Exact CPU SDF mirror powering tagged `scene_dist` / `scene_hit` / `raycast_hit`, exact Möller–Trumbore `mesh_raycast` (baked `mesh` + `.obj` + `.glb`), and the Surface Nets `.obj` / `.stl` / `.glb` / in-memory `mesh` extractor.
+- **`src/renderer.c` & `src/shaders.h`** — Uploads up to 512 3D primitives & 1024 profile vertices via `RGBA32F` textures (`texelFetch`), splices inline `sdf_shader`/`material_shader` hooks, renders a shared `1024×1024` directional shadow map across models & SDFs, and manages all OpenGL 3.3 / WebGL 2.0 passes.
 
 ---
 

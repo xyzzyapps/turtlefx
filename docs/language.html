@@ -432,6 +432,7 @@ end</code></pre>
               <tr><td><code>fill [ ... ]</code></td><td>Trace any outline with <code>fd</code>/<code>bk</code> — TurtleFX fills it solid (even stars &amp; notched spaceships!).</td></tr>
               <tr><td><code>color #hex</code> / <code>pen_width 3</code> (<code>pw</code>)</td><td>Change ink color and stroke thickness.</td></tr>
               <tr><td><code>glow 0.7</code> / <code>blend add</code> (or <code>alpha</code>)</td><td>Add neon aura; <code>blend add</code> makes overlapping strokes glow brighter like lasers.</td></tr>
+              <tr><td><code>solid [ ... ]</code> / <code>shell t [ ... ]</code> (2D CSG!)</td><td>Scoped 2D CSG boolean groups — compose <code>carve</code>, <code>intersect</code>, <code>smooth k</code>, <code>smooth_carve k</code>, <code>smooth_intersect k</code>, and <code>paint(blend:)</code> on circles, rects, segments, and triangles!</td></tr>
             </tbody>
           </table>
         </div>
@@ -574,28 +575,51 @@ end</code></pre>
           </svg>
         </div>
 
-        <h3>All 6 3D Shapes, Materials &amp; Sculpting Tools</h3>
+        <h3>3D Shapes, CSG Operators, Materials, Queries &amp; Meshes</h3>
         <div class="table-wrap">
           <table>
             <thead>
-              <tr><th>Command</th><th>What It Builds</th></tr>
+              <tr><th>Command</th><th>What It Builds / Does</th></tr>
             </thead>
             <tbody>
               <tr><td><code>sphere(radius)</code></td><td>A ball centered at the turtle.</td></tr>
-              <tr><td><code>box(w, h, d)</code></td><td>A 3D box (width, height, depth) rotated with the turtle.</td></tr>
+              <tr><td><code>box(w, h, d, round: 0)</code></td><td>A 3D box (width, height, depth) rotated with the turtle; optional <code>round:</code> / <code>bevel:</code> radius keeps outer size exact.</td></tr>
               <tr><td><code>capsule(length, radius)</code></td><td>A rounded cylinder shooting forward along the turtle's nose (perfect for tree trunks &amp; limbs!).</td></tr>
-              <tr><td><code>cylinder(radius, height)</code></td><td>A flat-topped cylinder standing along the turtle's up axis.</td></tr>
-              <tr><td><code>cone(radius, height)</code></td><td>A pointed cone (use <code>roll 180</code> to flip it upside down for a floating island!).</td></tr>
+              <tr><td><code>cylinder(radius, height, round: 0)</code></td><td>A flat-topped cylinder standing along the turtle's up axis.</td></tr>
+              <tr><td><code>cone(r, h)</code> / <code>cone(r0, r1, h)</code></td><td>Pointed cone (2 args) or truncated frustum from bottom radius <code>r0</code> to top radius <code>r1</code> (3 args or <code>top:</code>).</td></tr>
               <tr><td><code>torus(major, minor)</code></td><td>A 3D donut / halo ring.</td></tr>
-              <tr><td><code>material matte(#col)</code></td><td>Soft clay / plaster look with no shiny highlight.</td></tr>
-              <tr><td><code>material glossy(#col, rough: 0.25)</code></td><td>Shiny plastic / metal highlight (lower <code>rough</code> = shinier).</td></tr>
-              <tr><td><code>material emissive(#col, strength: 2.0)</code></td><td>Self-lit glowing crystal or torch (triggers <code>fx bloom</code> AND casts real 3D bounce light onto nearby surfaces!).</td></tr>
-              <tr><td><code>material stone(#col, rough: 0.7)</code></td><td>Procedural 3D weathered rock with cracks, grain, and micro-bump — ideal for dungeon walls and arches.</td></tr>
-              <tr><td><code>material tiles(#col, size: 1.5)</code></td><td>Staggered gothic flagstone floor tiles with mortar seams and per-tile variation.</td></tr>
-              <tr><td><code>sprite(src, size: 2.0, ...)</code></td><td>Draws a <code>.png</code> sprite sheet (<code>cols</code>, <code>rows</code>, <code>frame</code>, <code>flip_x</code>, <code>tint</code>) OR inline <code>"""..."""</code> pixel art — works in 2D/Retro AND as a depth-tested <strong>2.5D billboard</strong> in 3D! (Alias: <code>billboard</code>)</td></tr>
-              <tr><td><code>model("prop.obj", scale: 1.0)</code></td><td>Loads &amp; renders native <strong><code>.obj</code>, <code>.glb</code>, or <code>.gltf</code></strong> 3D meshes via raylib, automatically lit &amp; depth-composited with your 3D SDF world (optional <code>wireframe: on</code>, <code>tint: #hex</code>).</td></tr>
+              <tr><td><code>pipe(outer, inner, height, round: 0)</code></td><td>Exact hollow cylindrical pipe / sleeve along the turtle's up axis.</td></tr>
+              <tr><td><code>wedge(w, h, d, round: 0)</code></td><td>Sloped ramp / wedge rising linearly along the turtle's forward axis (<code>+Z</code>).</td></tr>
+              <tr><td><code>prism(sides, radius, height, round: 0)</code></td><td>Regular N-gon prism (e.g. <code>sides: 6</code> for hex pillars, <code>sides: 8</code> for octagons).</td></tr>
+              <tr><td><code>round_cone(length, r0, r1)</code></td><td>Tapered capsule along forward from radius <code>r0</code> to <code>r1</code> (organic limbs, laser beams, weapons).</td></tr>
+              <tr><td><code>plane(normal: [0,1,0], offset: 0)</code></td><td>Infinite half-space plane — use with <code>intersect</code> or <code>carve</code> to slice any solid or <code>shell</code> along any angle.</td></tr>
+              <tr><td><code>extrude(height, round: 0) [ ... ]</code></td><td>Sketches a 2D polygon via <code>pt(x, y)</code> or turtle <code>fd</code>/<code>rt</code>/<code>lt</code> and extrudes it along local up.</td></tr>
+              <tr><td><code>revolve(offset: 0, round: 0) [ ... ]</code></td><td>Lathes a 2D <code>(radius, height)</code> profile around local up (chalices, urns, columns, domes).</td></tr>
+              <tr><td><code>loft(round: 0) [ section [...] ... ]</code></td><td>Smoothly interpolates across any sequence of 2D cross-section profiles positioned along 3D turtle frames (auto-resampled &amp; twist-aligned).</td></tr>
+              <tr><td><code>domain(repeat:, count:, radial:, radius:, scale:, mirror:, twist:, bend:) [ ... ]</code></td><td>Single-slot GPU + CPU coordinate-space operator: finite/infinite Cartesian repetition, radial arrays, non-uniform scaling, mirror folding, twist, and bend (1 primitive slot instead of N!).</td></tr>
+              <tr><td><code>sdf_shader """..."""</code> &amp; <code>custom_sdf(id, p0..p3, round:)</code></td><td>Splices user GLSL <code>float userSDF(vec3 p, vec4 params, int id)</code> directly into the 3D raymarcher for custom analytical SDFs &amp; fractals.</td></tr>
+              <tr><td><code>material_shader """..."""</code> &amp; <code>material custom(id, color, p0..p3)</code></td><td>Splices user GLSL <code>vec3 userMaterial(vec3 pos, vec3 nor, vec3 baseCol, vec4 params, int id)</code> into 3D shading (values &gt; 1.0 automatically emit bloom!).</td></tr>
+              <tr><td><code>solid [ ... ]</code></td><td>Scoped CSG group (nested up to 8 deep) with automatic GPU bounding-sphere culling — <code>carve</code>/<code>intersect</code> inside stay local to the group.</td></tr>
               <tr><td><code>smooth k [ ... ]</code></td><td>Melts every shape inside together smoothly like soft clay (bigger <code>k</code> = meltier).</td></tr>
-              <tr><td><code>carve [ ... ]</code></td><td>Punches a clean hole out of earlier shapes — great for doorways, windows, and tunnels!</td></tr>
+              <tr><td><code>carve [ ... ]</code> / <code>smooth_carve k [ ... ]</code></td><td>Hard or smooth C¹ boolean subtraction — punches crisp or smoothly filleted holes and tunnels.</td></tr>
+              <tr><td><code>intersect [ ... ]</code> / <code>smooth_intersect k [ ... ]</code></td><td>Hard or smooth C¹ boolean intersection (keeps overlapping volume).</td></tr>
+              <tr><td><code>shell t [ ... ]</code></td><td>Hollows any enclosed solid to exact wall thickness <code>t</code> (combine with <code>intersect [ plane(...) ]</code> for open tops or cutaways).</td></tr>
+              <tr><td><code>paint(blend: 0) [ ... ]</code></td><td>Geometry-preserving volume operator — overrides color/material wherever the brush overlaps without changing shape distance.</td></tr>
+              <tr><td><code>twist k [ ... ]</code> / <code>bend k [ ... ]</code></td><td>Local-space coordinate deformations twisting around up or bending across X/Y.</td></tr>
+              <tr><td><code>mirror x|y|z [ ... ]</code></td><td>Duplicates &amp; reflects emitted shapes, sprites, and models across the local X, Y, or Z plane (optional <code>offset:</code>).</td></tr>
+              <tr><td><code>grid(nx, nz, dx, dz) [ ... ]</code> / <code>polar(n, radius) [ ... ]</code></td><td>Centered 2D/3D grid array and circular radial pattern placement blocks.</td></tr>
+              <tr><td><code>anchor bottom | top | center</code></td><td>Sets vertical alignment (also usable per-primitive via <code>anchor: bottom</code> so solids sit flush on <code>y = 0</code>).</td></tr>
+              <tr><td><code>align_up(nx, ny, nz)</code> / <code>orient(fwd, up)</code></td><td>Orients the 3D turtle frame to any surface normal or explicit forward/up vectors (pairs with <code>raycast_hit</code>!).</td></tr>
+              <tr><td><code>material surface(col, rough:, metallic:, emissive:, texture:, scale:)</code></td><td>General PBR-lite surface material with optional triplanar texture (<code>.png</code> path or inline <code>"""..."""</code> pixel art). Shorthand: <code>material texture(src, scale:, tint:)</code>.</td></tr>
+              <tr><td><code>material matte | glossy | emissive | stone | tiles(...)</code></td><td>Built-in quick materials: clay matte, shiny glossy, bloom + dynamic bounce-light emissive, procedural 3D stone, and flagstone tiles.</td></tr>
+              <tr><td><code>tag(bits) [ ... ]</code></td><td>Assigns a user-defined integer bitmask (default <code>1</code>; <code>0</code> = visual-only, skipped by default collision masks).</td></tr>
+              <tr><td><code>scene_dist</code> / <code>scene_normal</code> / <code>scene_hit(..., mask:)</code></td><td>Live CPU SDF queries matching the GPU scene — <code>scene_hit</code> returns <code>[dist, nx, ny, nz, tag, actor]</code>.</td></tr>
+              <tr><td><code>raycast</code> / <code>raycast_hit(origin, dir, max_dist:, mask:)</code></td><td>Sphere-traces a ray against the masked 3D SDF scene — <code>raycast_hit</code> returns <code>[hx, hy, hz, t, nx, ny, nz, tag, actor]</code>.</td></tr>
+              <tr><td><code>mesh_raycast([name_or_path,] origin, dir, max_dist:)</code></td><td>Exact Möller–Trumbore ray-triangle query against placed models, baked <code>mesh("id")</code> assets, or external <code>.obj</code> / <code>.glb</code> files — returns <code>[hx, hy, hz, t, nx, ny, nz, model_idx, actor]</code>.</td></tr>
+              <tr><td><code>mesh("id", res: 36) [ ... ]</code></td><td>Extracts a watertight Surface Nets triangle mesh (with normals &amp; vertex colors) and caches it for fast instancing via <code>model("id")</code> with 0 SDF slots spent and shared directional shadow mapping.</td></tr>
+              <tr><td><code>export_mesh("out.obj" | "out.stl" | "out.glb", res: 48)</code></td><td>Exports the live 3D SDF scene — or a named baked mesh via <code>export_mesh("id", "out.glb")</code> — to Wavefront <code>.obj</code>, binary <code>.stl</code>, or glTF 2.0 binary <code>.glb</code> (with smooth normals &amp; vertex colors).</td></tr>
+              <tr><td><code>sprite(src, size: 2.0, ...)</code></td><td>Draws a <code>.png</code> sprite sheet (<code>cols</code>, <code>rows</code>, <code>frame</code>, <code>flip_x</code>, <code>tint</code>) OR inline <code>"""..."""</code> pixel art — works in 2D/Retro AND as a depth-tested <strong>2.5D billboard</strong> in 3D! (Alias: <code>billboard</code>)</td></tr>
+              <tr><td><code>model("prop.obj" | "id", scale: 1.0)</code></td><td>Renders in-memory baked <code>mesh("id")</code> assets OR external <strong><code>.obj</code> / <code>.glb</code> / <code>.gltf</code></strong> meshes via raylib, automatically lit &amp; depth-composited with your 3D SDF world.</td></tr>
               <tr><td><code>camera(pos: [...], look: [...], fov: 48)</code></td><td>Places your eye in 3D space and aims it at <code>look</code>.</td></tr>
               <tr><td><code>light sun(dir: [...], color: #hex, shadows: soft)</code></td><td>Sets sun direction, tint, and soft raymarched shadows (or <code>shadows: off</code>).</td></tr>
               <tr><td><code>sky #hex</code> or <code>sky gradient(#top, #bot)</code></td><td>Sets the 3D background sky color or vertical gradient.</td></tr>
@@ -703,6 +727,70 @@ on frame(dt)
   ]
 end</code></pre>
         </div>
+
+        <h3>Orthogonal CSG, Triplanar Textures, Live SDF Physics &amp; Mesh Baking (Example 8)</h3>
+        <p>
+          Press <strong><code>8</code></strong> inside TurtleFX to explore <code>examples/08_csg_dungeon.logo</code>:
+          scoped <code>solid</code> CSG groups, glowing <code>paint</code> volumes, pure <code>shell</code> + <code>plane</code> slicing,
+          triplanar ASCII <code>material texture(...)</code>, metallic <code>revolve</code> &amp; twisted <code>extrude</code> profiles,
+          4 instanced Surface Nets <code>mesh("corner_obelisk")</code> assets, and live <code>tag</code>-filtered <code>scene_hit</code> / <code>raycast_hit</code> + <code>align_up</code> surface probing.
+        </p>
+
+        <figure style="margin: 1.5rem 0;">
+          <img src="assets/csg_dungeon.png" alt="TurtleFX Example 8: 3D CSG Dungeon combining scoped paint/carve arch, triplanar textured stairs and ramp, shell+plane hollow box, revolved metallic chalice, baked mesh obelisks, and live raycast align_up surface probe" style="width:100%; border-radius:6px; border:1px solid #27272f; display:block;" />
+          <figcaption style="margin-top:0.55rem; font-size:0.86rem; color:#9a9aa6;">
+            <code>examples/08_csg_dungeon.logo</code> — Composing orthogonal CSG, <code>paint</code>, <code>shell</code> + <code>plane</code>, triplanar <code>texture</code>, baked <code>mesh</code> props, and live <code>raycast_hit</code> + <code>align_up</code> physics.
+          </figcaption>
+        </figure>
+
+        <div class="code-box">
+          <div class="code-title">Bake a Reusable Prop, Slice a Shell with a Plane, and Snap onto Raycast Hits <button class="copy-btn">Copy</button></div>
+<pre><code>; 1. Bake a procedural multi-color prop ONCE into a fast GPU mesh (0 live SDF slots!)
+mesh("obelisk", res: 30) [
+  solid [
+    material surface(#5a527a, rough: 0.65)
+    prism(sides: 6, radius: 0.58, height: 2.6, anchor: bottom)
+    paint(blend: 0.06) [
+      material surface(#38bdf8)
+      at 0 1.4 0 [ box(2.0, 0.26, 2.0) ]
+    ]
+  ]
+]
+
+; 2. Pure shell sliced open by an arbitrary half-space plane
+solid [
+  shell 0.18 [ box(2.2, 1.3, 2.2, round: 0.06, anchor: bottom) ]
+  intersect  [ plane([0, 1, 0], offset: 1.08) ]
+]
+
+; 3. Stamp 4 instanced copies &amp; snap a marker perpendicular onto any raycast hit
+grid(2, 2, 11, 8.5) [ model("obelisk") ]
+let hit = raycast_hit([px, py, pz], [0, 0, -1], max_dist: 8, mask: 3)
+if hit[3] &gt; 0 [
+  tag 0 [
+    at hit[0] hit[1] hit[2] [
+      align_up(hit[4], hit[5], hit[6])
+      material emissive(#2ee68a, strength: 2.0)
+      torus(0.22, 0.035)
+    ]
+  ]
+]</code></pre>
+        </div>
+        <h3>General Operators: <code>domain</code>, <code>loft</code>, Inline GLSL &amp; <code>mesh_raycast</code> (Example 9)</h3>
+        <p>
+          Press <strong><code>9</code></strong> inside TurtleFX to inspect <code>examples/09_advanced_operators.logo</code>:
+          a 7-pillar colonnade and 10-tooth radial gear built in <strong>1 GPU primitive slot each</strong> via <code>domain(...)</code>,
+          a multi-profile <code>loft [ section [...] ... ]</code> brass spire,
+          an inline GLSL <code>sdf_shader</code> + <code>material_shader</code> glowing crystal,
+          a shadow-mapped Surface Nets baked relic, and live <code>mesh_raycast</code> + <code>raycast_hit</code> beams (press <strong><code>F5</code></strong> to see the BVH bounding spheres &amp; hit normals!).
+        </p>
+
+        <figure style="margin: 1.5rem 0;">
+          <img src="assets/advanced_operators.png" alt="TurtleFX Example 9: domain repetition colonnade and radial gear, multi-section loft spire, inline GLSL sdf_shader and material_shader crystal, shadow-mapped baked mesh relic, and live mesh_raycast laser" style="width:100%; border-radius:6px; border:1px solid #27272f; display:block;" />
+          <figcaption style="margin-top:0.55rem; font-size:0.86rem; color:#9a9aa6;">
+            <code>examples/09_advanced_operators.logo</code> — Composing <code>domain</code>, <code>loft</code>, inline GLSL <code>sdf_shader</code> &amp; <code>material_shader</code>, shared shadow maps, and unified <code>mesh_raycast</code>.
+          </figcaption>
+        </figure>
       </section>
 
       <!-- CHAPTER 8: ACTORS & MESSAGE PASSING -->
@@ -1159,12 +1247,11 @@ end</code></pre>
             </p>
           </div>
           <div class="mini-box">
-            <h4>3D SDF Texture (256 × 5 RGBA32F)</h4>
+            <h4>3D SDF Texture (256 × 8 RGBA32F) + Material Atlas (512 × 256)</h4>
             <p>
-              <strong>Row 0:</strong> <code>(type, px, py, pz)</code><br>
-              <strong>Row 1:</strong> <code>(fwd.x, fwd.y, fwd.z, size0)</code><br>
-              <strong>Row 2:</strong> <code>(up.x, up.y, up.z, size1)</code><br>
-              <strong>Row 3–4:</strong> <code>(r, g, b, size2)</code> + <code>(mat, param, smoothK, op)</code>
+              <strong>Rows 0–4:</strong> <code>(type, pos)</code>, <code>(fwd, p0)</code>, <code>(up, p1)</code>, <code>(rgb, p2)</code>, <code>(mat, param, smoothK, op)</code><br>
+              <strong>Rows 5–6:</strong> <code>(roundR, twistK, bendK, extra)</code> + <code>(metallic, texSlot, texScale, emissive)</code><br>
+              <strong>Row 7:</strong> up to <code>512</code> 2D profile vertices for <code>extrude</code> &amp; <code>revolve</code>
             </p>
           </div>
         </div>
@@ -1176,7 +1263,7 @@ end</code></pre>
             fetches each shape via <code>texelFetch(uPrims, ivec2(i, row), 0)</code>, and measures its exact mathematical distance <code>d</code>:
             <br>• <strong>2D mode:</strong> <code>d = sdSegment(p, a, b) - halfWidth</code>. Pixels where <code>d &lt; 0</code> are inside the line; <code>smoothstep</code> gives crisp anti-aliasing, and <code>exp(-max(d, 0) / radius)</code> adds the neon halo!
             <br>• <strong>Retro mode:</strong> <code>scene_rt</code> is shrunk to <code>320×180</code> (<code>TEXTURE_FILTER_POINT</code>), pixel centers snap to <code>floor(uv * res) + 0.5</code>, and coverage becomes a crisp 1-bit <code>step(d, 0.0)</code>.
-            <br>• <strong>3D mode:</strong> Every pixel shoots a 3D camera ray and sphere-traces up to 84 steps (<code>t += mapScene(pos).d</code>), blending shapes with <code>min</code>, <code>smin</code> (<code>smooth</code>), or <code>max(d, -dPrim)</code> (<code>carve</code>), shading <code>stone</code>/<code>tiles</code> noise, dynamic emissive bounce lights, 28-step soft shadows, AO, and fog — AND writes true perspective <code>gl_FragDepth</code> into the framebuffer so raylib's native <code>BeginMode3D()</code> pass can draw cached <code>.obj</code>/<code>.glb</code> models and alpha-cutout 2.5D pixel-art billboards seamlessly occluded behind and in front of SDF walls!
+            <br>• <strong>3D mode:</strong> Every pixel shoots a 3D camera ray and sphere-traces up to 96 steps (<code>t += mapScene(pos).d</code>) using an 8-level scoped CSG stack with automatic bounding-sphere group skipping, evaluating hard &amp; smooth booleans, <code>shell</code>, <code>paint</code> volumes, PBR <code>surface</code> + triplanar atlas textures, <code>stone</code>/<code>tiles</code> noise, dynamic emissive bounce lights, 28-step soft shadows, AO, and fog — AND writes true perspective <code>gl_FragDepth</code> into the framebuffer so raylib's native <code>BeginMode3D()</code> pass can draw cached <code>mesh("id")</code> / <code>.obj</code> / <code>.glb</code> models and alpha-cutout 2.5D pixel-art billboards seamlessly occluded behind and in front of SDF walls!
           </li>
           <li>
             <strong>Stage 5 — Pass 2: Optional 2-Pass Bloom:</strong>
@@ -1204,8 +1291,8 @@ end</code></pre>
             </thead>
             <tbody>
               <tr><td>2D / Retro shapes per frame</td><td><strong>1,024</strong> segments, dots, rects, or filled triangles</td></tr>
-              <tr><td>3D shapes per frame</td><td><strong>256</strong> spheres, capsules, boxes, cylinders, cones, or toruses</td></tr>
-              <tr><td>Sprites &amp; 3D Models per frame</td><td><strong>128</strong> sprites/billboards (<strong>64</strong> cached textures), <strong>64</strong> <code>.obj</code>/<code>.glb</code> model draws (<strong>32</strong> cached meshes)</td></tr>
+              <tr><td>3D shapes &amp; profiles per frame</td><td><strong>512</strong> 3D primitives/CSG opcodes, <strong>1,024</strong> 2D profile vertices (max <strong>64</strong>/profile), <strong>24</strong> loft sections, <strong>8</strong> triplanar material texture slots</td></tr>
+              <tr><td>Sprites &amp; 3D Models per frame</td><td><strong>128</strong> sprites/billboards (<strong>64</strong> cached textures), <strong>64</strong> model draws (<strong>48</strong> cached models, <strong>16</strong> baked <code>mesh</code> assets)</td></tr>
               <tr><td>Live Actors &amp; Messages</td><td><strong>256</strong> simultaneous actors, <strong>32</strong> actor types, <strong>12</strong> fields/actor, <strong>256</strong> queued messages/wave</td></tr>
               <tr><td>Items inside a single list</td><td><strong>64</strong> numbers (<code>[0]</code> through <code>[63]</code>)</td></tr>
               <tr><td>Variables / Custom commands</td><td><strong>256</strong> globals, <strong>256</strong> locals, <strong>64</strong> <code>to ... end</code> commands</td></tr>
@@ -1220,11 +1307,12 @@ end</code></pre>
           <p>
             Want to watch your turtle draw every line, 3D branch, <code>.obj</code> model, and sprite <strong>in slow motion</strong> with a live
             <strong>simulated clock</strong> (analog dial + digital millisecond readout), per-step <strong>Actor owner tags</strong> (<code>[hero#1]</code>, <code>[spark3d#7]</code>),
-            live actor/message counters, and glowing <code>send</code>/<code>broadcast</code> <strong>message arrows</strong>?
+            glowing <code>send</code>/<code>broadcast</code> <strong>message arrows</strong>, <strong><code>solid [...]</code> BVH bounding spheres</strong>, and live <strong><code>raycast</code> / <code>mesh_raycast</code> / <code>scene_hit</code> probe beams &amp; hit normals</strong>?
             Launch with <code>-debug</code> (or press <code>F5</code> anytime while running):
           </p>
-          <pre><code data-lang="sh">.\build\turtlefx.exe -debug examples\03_3d_crystal_tree.logo
-.\build\turtlefx.exe -debug --speed 0.1 examples\02_neon_2d.logo</code></pre>
+          <pre><code data-lang="sh">.\build\turtlefx.exe -debug examples\09_advanced_operators.logo
+.\build\turtlefx.exe -debug --speed 0.1 examples\02_neon_2d.logo
+.\build\turtlefx.exe --export examples\09_advanced_operators.logo out.glb --res 48</code></pre>
           <p style="margin-top:0.75rem;">
             <strong>Debug hotkeys:</strong>
             <code>Tab</code> pauses/resumes the simulated clock ·
@@ -1233,14 +1321,21 @@ end</code></pre>
             <code>-</code> / <code>+</code> adjusts slow-mo speed ·
             <code>Backspace</code> replays the current frame's drawing from step 0.
           </p>
+          <figure style="margin: 1rem 0 0;">
+            <img src="assets/debug_probes.png" alt="TurtleFX -debug mode showing gold BVH bounding-sphere wireframes around solid groups and live cyan/magenta raycast and mesh_raycast hit normal probes" style="width:100%; border-radius:6px; border:1px solid #27272f; display:block;" />
+            <figcaption style="margin-top:0.5rem; font-size:0.84rem; color:#9a9aa6;">
+              <code>-debug</code> / <code>F5</code> on Example 9 — Automatic <code>solid [...]</code> BVH spheres plus live <code>raycast_hit</code> &amp; <code>mesh_raycast</code> hit normals.
+            </figcaption>
+          </figure>
         </div>
 
         <div class="note-block">
           <h3>Explore the C Source Files on GitHub</h3>
           <ul>
             <li><a href="https://github.com/xyzzyapps/turtlefx/blob/main/src/logo_parser.c" target="_blank" rel="noopener"><code>src/logo_parser.c</code></a> — Reads your <code>.logo</code> text and checks syntax.</li>
-            <li><a href="https://github.com/xyzzyapps/turtlefx/blob/main/src/logo_vm.c" target="_blank" rel="noopener"><code>src/logo_vm.c</code></a> — Runs your code, moves the 2D/3D turtle, and fills concave polygons.</li>
-            <li><a href="https://github.com/xyzzyapps/turtlefx/blob/main/src/renderer.c" target="_blank" rel="noopener"><code>src/renderer.c</code></a> — Sends shapes to the GPU and manages the 3 render passes.</li>
+            <li><a href="https://github.com/xyzzyapps/turtlefx/blob/main/src/logo_vm.c" target="_blank" rel="noopener"><code>src/logo_vm.c</code></a> — Runs your code, moves the 2D/3D turtle, builds scoped CSG bounding spheres, and fills concave polygons.</li>
+            <li><a href="https://github.com/xyzzyapps/turtlefx/blob/main/src/sdf_cpu.c" target="_blank" rel="noopener"><code>src/sdf_cpu.c</code></a> — Exact CPU SDF mirror for tagged <code>scene_dist</code> / <code>scene_hit</code> / <code>raycast_hit</code> queries and Surface Nets mesh extraction / <code>.obj</code> &amp; <code>.stl</code> export.</li>
+            <li><a href="https://github.com/xyzzyapps/turtlefx/blob/main/src/renderer.c" target="_blank" rel="noopener"><code>src/renderer.c</code></a> — Packs shapes &amp; triplanar textures to VRAM, uploads baked <code>mesh</code> assets, and manages all render passes.</li>
             <li><a href="https://github.com/xyzzyapps/turtlefx/blob/main/src/shaders.h" target="_blank" rel="noopener"><code>src/shaders.h</code></a> — All 5 hidden OpenGL 3.3 GLSL shaders (2D, 3D, Bloom, Blur, Post-FX).</li>
             <li><a href="https://github.com/xyzzyapps/turtlefx/blob/main/src/main.c" target="_blank" rel="noopener"><code>src/main.c</code></a> — Window, keyboard controls, live hot-reload on save, and <code>F12</code> screenshots.</li>
           </ul>

@@ -1,5 +1,6 @@
 #include "logo_lang.h"
 #include "renderer.h"
+#include "sdf_cpu.h"
 
 #include <ctype.h>
 #include <math.h>
@@ -25,9 +26,11 @@ static const char *BUILTIN_EXAMPLES[] = {
     "examples/04_retro_3d.logo",
     "examples/05_custom_shader.logo",
     "examples/06_actor_swarm.logo",
-    "examples/07_hades_courtyard.logo"
+    "examples/07_hades_courtyard.logo",
+    "examples/08_csg_dungeon.logo",
+    "examples/09_advanced_operators.logo"
 };
-static const int NUM_EXAMPLES = 7;
+static const int NUM_EXAMPLES = 9;
 
 /* Simple cached WAV sound bank (lazy-loaded on first play("file.wav")) */
 #define MAX_CACHED_SOUNDS 32
@@ -138,7 +141,7 @@ typedef struct {
 
 static void session_free(ScriptSession *sess) {
     if (sess->prog) { logo_program_free(sess->prog); sess->prog = NULL; }
-    if (sess->vm)   { free(sess->vm); sess->vm = NULL; }
+    if (sess->vm)   { logo_vm_free(sess->vm); free(sess->vm); sess->vm = NULL; }
 }
 
 static bool session_load_source(ScriptSession *sess, const char *label, const char *src, LogoHostInput input) {
@@ -147,7 +150,7 @@ static bool session_load_source(ScriptSession *sess, const char *label, const ch
         sess->prog = NULL;
     }
     if (!sess->vm) sess->vm = (LogoVM *)calloc(1, sizeof(LogoVM));
-    else memset(sess->vm, 0, sizeof(LogoVM));
+    else { logo_vm_free(sess->vm); memset(sess->vm, 0, sizeof(LogoVM)); }
     sess->load_err[0] = '\0';
     snprintf(sess->path, sizeof(sess->path), "%s", label ? label : "editor.logo");
     sess->mtime = 0;
@@ -175,7 +178,7 @@ static bool session_load(ScriptSession *sess, const char *path, LogoHostInput in
         sess->prog = NULL;
     }
     if (!sess->vm) sess->vm = (LogoVM *)calloc(1, sizeof(LogoVM));
-    else memset(sess->vm, 0, sizeof(LogoVM));
+    else { logo_vm_free(sess->vm); memset(sess->vm, 0, sizeof(LogoVM)); }
     sess->load_err[0] = '\0';
     strncpy(sess->path, path, sizeof(sess->path) - 1);
     sess->mtime = file_mtime(path);
@@ -331,7 +334,8 @@ static void build_debug_scene_slice(const SceneIR *full, SceneIR *out, double st
     for (int i = 0; i < full->prim2d_count; i++) {
         Prim2D p = full->prims2d[i];
         if (p.draw_seq > active_seq) continue;
-        if (p.draw_seq == active_seq) {
+        bool is_ctrl2d = (p.op_type == OP3D_GROUP_PUSH || p.op_type == OP3D_GROUP_POP || p.op_type == OP3D_SHELL);
+        if (!is_ctrl2d && p.draw_seq == active_seq) {
             cur->valid = true;
             cur->is_3d = false;
             cur->actor_id = p.actor_id;
@@ -371,15 +375,23 @@ static void build_debug_scene_slice(const SceneIR *full, SceneIR *out, double st
     for (int i = 0; i < full->prim3d_count; i++) {
         Prim3D p = full->prims3d[i];
         if (p.draw_seq > active_seq) continue;
-        if (p.draw_seq == active_seq) {
+        bool is_ctrl = (p.op_type == OP3D_GROUP_PUSH || p.op_type == OP3D_GROUP_POP || p.op_type == OP3D_SHELL);
+        if (p.op_type == OP3D_GROUP_PUSH) p.p0 = 0.0f; /* Disable index jump while slicing */
+        if (!is_ctrl && p.draw_seq == active_seq) {
             cur->valid = true;
             cur->is_3d = true;
             cur->actor_id = p.actor_id;
             format_actor_tag(p.actor_id, p.actor_name, cur->actor_tag);
-            float sc = (p.op_type == OP3D_CARVE) ? 1.0f : (0.25f + 0.75f * frac);
+            bool is_sub = (p.op_type == OP3D_CARVE || p.op_type == OP3D_SMOOTH_CARVE || p.op_type == OP3D_PAINT);
+            float sc = is_sub ? 1.0f : (0.25f + 0.75f * frac);
             cur->x = p.px; cur->y = p.py; cur->z = p.pz;
-            const char *op_tag = (p.op_type == OP3D_CARVE) ? "CARVE " :
-                                 (p.op_type == OP3D_SMOOTH_UNION ? "SMOOTH " : "");
+            const char *op_tag = "";
+            if (p.op_type == OP3D_CARVE)                 op_tag = "CARVE ";
+            else if (p.op_type == OP3D_SMOOTH_UNION)     op_tag = "SMOOTH ";
+            else if (p.op_type == OP3D_INTERSECT)        op_tag = "INTERSECT ";
+            else if (p.op_type == OP3D_SMOOTH_CARVE)     op_tag = "SCARVE ";
+            else if (p.op_type == OP3D_SMOOTH_INTERSECT) op_tag = "SINT ";
+            else if (p.op_type == OP3D_PAINT)            op_tag = "PAINT ";
             if (p.type == PRIM3D_CAPSULE) {
                 float len = p.p0 * (0.08f + 0.92f * frac);
                 p.p0 = len;
@@ -397,11 +409,35 @@ static void build_debug_scene_slice(const SceneIR *full, SceneIR *out, double st
                 p.p0 *= sc; p.p1 *= sc;
                 snprintf(cur->label, sizeof(cur->label), "%sCYLINDER r=%.2f h=%.2f", op_tag, p.p0, p.p1 * 2.0f);
             } else if (p.type == PRIM3D_CONE) {
-                p.p0 *= sc; p.p1 *= sc;
-                snprintf(cur->label, sizeof(cur->label), "%sCONE r=%.2f h=%.2f", op_tag, p.p0, p.p1);
+                p.p0 *= sc; p.p1 *= sc; p.p2 *= sc;
+                snprintf(cur->label, sizeof(cur->label), "%sCONE r0=%.2f r1=%.2f h=%.2f", op_tag, p.p0, p.p2, p.p1);
             } else if (p.type == PRIM3D_TORUS) {
                 p.p0 *= sc; p.p1 *= sc;
                 snprintf(cur->label, sizeof(cur->label), "%sTORUS R=%.2f r=%.2f", op_tag, p.p0, p.p1);
+            } else if (p.type == PRIM3D_PIPE) {
+                p.p0 *= sc; p.p1 *= sc; p.p2 *= sc;
+                snprintf(cur->label, sizeof(cur->label), "%sPIPE r=%.2f/%.2f h=%.2f", op_tag, p.p0, p.p1, p.p2 * 2.0f);
+            } else if (p.type == PRIM3D_WEDGE) {
+                p.p0 *= sc; p.p1 *= sc; p.p2 *= sc;
+                snprintf(cur->label, sizeof(cur->label), "%sWEDGE %.1fx%.1fx%.1f", op_tag, p.p0 * 2.0f, p.p1 * 2.0f, p.p2 * 2.0f);
+            } else if (p.type == PRIM3D_PRISM) {
+                p.p0 *= sc; p.p1 *= sc;
+                snprintf(cur->label, sizeof(cur->label), "%sPRISM %d-gon r=%.2f", op_tag, (int)(p.p2 + 0.5f), p.p0);
+            } else if (p.type == PRIM3D_ROUND_CONE) {
+                float len = p.p0 * (0.08f + 0.92f * frac);
+                p.p0 = len;
+                snprintf(cur->label, sizeof(cur->label), "%sRCONE len=%.2f r=%.2f->%.2f", op_tag, len, p.p1, p.p2);
+            } else if (p.type == PRIM3D_EXTRUDE) {
+                p.p0 *= sc;
+                snprintf(cur->label, sizeof(cur->label), "%sEXTRUDE %dpts h=%.2f", op_tag, (int)(p.p2 + 0.5f), p.p0 * 2.0f);
+            } else if (p.type == PRIM3D_REVOLVE) {
+                snprintf(cur->label, sizeof(cur->label), "%sREVOLVE %dpts", op_tag, (int)(p.p2 + 0.5f));
+            } else if (p.type == PRIM3D_PLANE) {
+                snprintf(cur->label, sizeof(cur->label), "%sPLANE off=%.2f", op_tag, p.extra);
+            } else if (p.type == PRIM3D_LOFT_SEG) {
+                snprintf(cur->label, sizeof(cur->label), "%sLOFT %dpts len=%.2f", op_tag, (int)(p.p3 + 0.5f), p.p0);
+            } else if (p.type == PRIM3D_CUSTOM_SDF) {
+                snprintf(cur->label, sizeof(cur->label), "%sCUSTOM_SDF id=%d", op_tag, (int)(p.custom_id + 0.5f));
             }
         }
         out->prims3d[out->prim3d_count++] = p;
@@ -469,6 +505,88 @@ static bool debug_project_point(const SceneIR *full, float x, float y, float z,
 
 static void draw_debug_overlays(const SceneIR *full, const DebugState *dbg,
                                 const DebugCursorInfo *cur, int view_w, int view_h) {
+    /* 0A. Solid [...] Automatic Bounding-Sphere Wireframes (3D BVH culling volumes) */
+    int bvh_count = 0;
+    if (full->mode == RENDER_MODE_3D) {
+        float cfx = full->cam_look[0] - full->cam_pos[0];
+        float cfz = full->cam_look[2] - full->cam_pos[2];
+        float crx = -cfz, cry = 0.0f, crz = cfx;
+        float crl = sqrtf(crx * crx + crz * crz);
+        if (crl > 1e-5f) { crx /= crl; crz /= crl; }
+        else             { crx = 1.0f; crz = 0.0f; }
+
+        for (int i = 0; i < full->prim3d_count; i++) {
+            const Prim3D *p = &full->prims3d[i];
+            if (p->op_type != OP3D_GROUP_PUSH || p->p0 <= 0.01f) continue;
+            bvh_count++;
+            float cx = 0, cy = 0, ex = 0, ey = 0;
+            if (!debug_project_point(full, p->px, p->py, p->pz, view_w, view_h, &cx, &cy)) continue;
+            debug_project_point(full, p->px + crx * p->p0, p->py + cry * p->p0, p->pz + crz * p->p0,
+                                view_w, view_h, &ex, &ey);
+            float sr = sqrtf((ex - cx) * (ex - cx) + (ey - cy) * (ey - cy));
+            if (sr < 6.0f || sr > (float)view_w * 0.9f) continue;
+            Color bcol = (Color){250, 204, 21, 135};
+            DrawCircleLines((int)cx, (int)cy, sr, bcol);
+            DrawCircleLines((int)cx, (int)cy, sr * 0.985f, (Color){250, 204, 21, 60});
+            DrawLine((int)cx - 5, (int)cy, (int)cx + 5, (int)cy, bcol);
+            DrawLine((int)cx, (int)cy - 5, (int)cx, (int)cy + 5, bcol);
+            char btag[32];
+            snprintf(btag, sizeof(btag), "BVH r=%.1f", p->p0);
+            int btw = MeasureText(btag, 10) + 8;
+            int bty = (int)(cy - sr) - 14;
+            if (bty < 72) bty = (int)cy - 14;
+            DrawRectangle((int)cx - btw / 2, bty, btw, 13, (Color){14, 16, 22, 195});
+            DrawText(btag, (int)cx - btw / 2 + 4, bty + 2, 10, (Color){250, 204, 21, 230});
+        }
+    }
+
+    /* 0B. Live Raycast / Mesh-Raycast / Scene-Hit Query Probes */
+    for (int i = 0; i < full->debug_probe_count; i++) {
+        const DebugProbeEvent *pr = &full->debug_probes[i];
+        float ox = 0, oy = 0, hx = 0, hy = 0;
+        bool ok_o = debug_project_point(full, pr->ox, pr->oy, pr->oz, view_w, view_h, &ox, &oy);
+        bool ok_h = debug_project_point(full, pr->hx, pr->hy, pr->hz, view_w, view_h, &hx, &hy);
+        if (!ok_o && !ok_h) continue;
+
+        if (pr->kind == 1) {
+            /* Point probe (scene_hit) */
+            Color pcol = pr->hit ? (Color){251, 191, 36, 240} : (Color){148, 163, 184, 180};
+            DrawPolyLines((Vector2){ox, oy}, 4, 7.0f, 0.0f, pcol);
+            DrawCircle((int)ox, (int)oy, 2.5f, pcol);
+            if (pr->hit) {
+                float nx = 0, ny = 0;
+                if (debug_project_point(full, pr->ox + pr->nx * 0.65f, pr->oy + pr->ny * 0.65f, pr->oz + pr->nz * 0.65f,
+                                        view_w, view_h, &nx, &ny)) {
+                    DrawLineEx((Vector2){ox, oy}, (Vector2){nx, ny}, 2.0f, (Color){253, 224, 71, 240});
+                }
+            }
+        } else {
+            /* Ray probe (0 = SDF raycast, 2 = mesh_raycast) */
+            Color rcol = (pr->kind == 2)
+                ? (pr->hit ? (Color){244, 114, 182, 240} : (Color){168, 85, 247, 130})
+                : (pr->hit ? (Color){56, 189, 248, 240}  : (Color){148, 163, 184, 130});
+            DrawLineEx((Vector2){ox, oy}, (Vector2){hx, hy}, 2.2f, rcol);
+            DrawCircle((int)ox, (int)oy, 3.5f, rcol);
+            if (pr->hit) {
+                DrawCircle((int)hx, (int)hy, 4.5f, WHITE);
+                DrawCircleLines((int)hx, (int)hy, 8.0f, rcol);
+                float nx = 0, ny = 0;
+                if (debug_project_point(full, pr->hx + pr->nx * 0.70f, pr->hy + pr->ny * 0.70f, pr->hz + pr->nz * 0.70f,
+                                        view_w, view_h, &nx, &ny)) {
+                    DrawLineEx((Vector2){hx, hy}, (Vector2){nx, ny}, 2.2f, (Color){253, 224, 71, 245});
+                    DrawCircle((int)nx, (int)ny, 2.5f, (Color){253, 224, 71, 245});
+                }
+                char ptag[40];
+                if (pr->kind == 2) snprintf(ptag, sizeof(ptag), "MESH HIT");
+                else               snprintf(ptag, sizeof(ptag), "SDF HIT tag=%d", pr->tag);
+                int ptw = MeasureText(ptag, 10) + 10;
+                DrawRectangle((int)hx + 10, (int)hy - 16, ptw, 15, (Color){12, 14, 20, 220});
+                DrawRectangleLines((int)hx + 10, (int)hy - 16, ptw, 15, rcol);
+                DrawText(ptag, (int)hx + 15, (int)hy - 14, 10, rcol);
+            }
+        }
+    }
+
     /* 0. Actor Message-Passing Beams (send / broadcast arrows!) */
     for (int i = 0; i < dbg->trail_count; i++) {
         const DebugMsgTrail *tr = &dbg->trails[i];
@@ -565,10 +683,15 @@ static void draw_debug_overlays(const SceneIR *full, const DebugState *dbg,
              dbg->last_dt_sim * 1000.0, dbg->last_dt_real * 1000.0, dbg->draw_rate);
     DrawText(dt_line, px + 14, py + 53, 12, (Color){155, 170, 195, 255});
 
-    /* Actor & Mailbox Telemetry Row */
-    char act_line[96];
-    snprintf(act_line, sizeof(act_line), "ACTORS: %d alive   |   MSGS: %d/frame (%d total)",
-             full->live_actor_count, full->frame_msg_count, dbg->total_msgs);
+    /* Actor, Mailbox & Query Telemetry Row */
+    char act_line[112];
+    if (full->debug_probe_count > 0 || bvh_count > 0) {
+        snprintf(act_line, sizeof(act_line), "ACTORS:%d  MSGS:%d  |  PROBES:%d  BVH:%d",
+                 full->live_actor_count, full->frame_msg_count, full->debug_probe_count, bvh_count);
+    } else {
+        snprintf(act_line, sizeof(act_line), "ACTORS: %d alive   |   MSGS: %d/frame (%d total)",
+                 full->live_actor_count, full->frame_msg_count, dbg->total_msgs);
+    }
     Color act_col = (full->frame_msg_count > 0 || dbg->trail_count > 0)
         ? (Color){242, 184, 75, 255}
         : (Color){138, 180, 248, 255};
@@ -622,6 +745,7 @@ static void draw_debug_overlays(const SceneIR *full, const DebugState *dbg,
     DrawText("SIM CLK", (int)cx - 24, (int)cy + 46, 11, (Color){155, 175, 200, 255});
 }
 
+#ifndef __EMSCRIPTEN__
 static bool test_space_down(const char *name) {
     return name && strcmp(name, "space") == 0;
 }
@@ -698,6 +822,39 @@ static int run_verify_mode(int argc, char **argv) {
                     snprintf(sess.load_err, sizeof(sess.load_err), "Expected >= 1 hit on Skelly in Hades courtyard");
                     ok = false;
                 }
+            } else if (strstr(path, "08_csg_dungeon.logo") != NULL) {
+                double t = 0.0;
+                for (int f = 0; f < 30 && !sess.vm->has_error; f++) {
+                    t += 0.016;
+                    logo_vm_run_frame(sess.vm, t, 0.016, dummy);
+                }
+                double orb_y = 0.0, beam_t = -1.0;
+                for (int g = 0; g < sess.vm->global_count; g++) {
+                    if (strcmp(sess.vm->globals[g].name, "py") == 0) orb_y = sess.vm->globals[g].val.num;
+                    if (strcmp(sess.vm->globals[g].name, "beam_t") == 0) beam_t = sess.vm->globals[g].val.num;
+                }
+                printf("       -> CSG dungeon physics check: orb_y=%.3f beam_t=%.3f (prims3D=%d, polyPts=%d)\n",
+                       orb_y, beam_t, sess.vm->scene.prim3d_count, sess.vm->scene.poly_pt_count);
+                if (fabs(orb_y - 0.36) > 0.05 || beam_t <= 0.1 || beam_t > 5.0) {
+                    snprintf(sess.load_err, sizeof(sess.load_err),
+                             "CSG dungeon physics mismatch: orb_y=%.3f (exp ~0.36), beam_t=%.3f", orb_y, beam_t);
+                    ok = false;
+                }
+            } else if (strstr(path, "09_advanced_operators.logo") != NULL) {
+                logo_vm_run_frame(sess.vm, 1.5, 0.016, dummy);
+                double tm = -1.0, ts = -1.0;
+                for (int g = 0; g < sess.vm->global_count; g++) {
+                    if (strcmp(sess.vm->globals[g].name, "probe_t_mesh") == 0) tm = sess.vm->globals[g].val.num;
+                    if (strcmp(sess.vm->globals[g].name, "probe_t_sdf") == 0)  ts = sess.vm->globals[g].val.num;
+                }
+                printf("       -> Advanced operators check: mesh_raycast=%.3f sdf_raycast=%.3f probes=%d baked=%d\n",
+                       tm, ts, sess.vm->scene.debug_probe_count, sess.vm->baked_meshes.count);
+                if (tm <= 0.5 || tm > 4.0 || ts <= 0.5 || ts > 4.0 || sess.vm->scene.debug_probe_count < 2) {
+                    snprintf(sess.load_err, sizeof(sess.load_err),
+                             "Advanced operators mismatch: mesh_t=%.3f sdf_t=%.3f probes=%d",
+                             tm, ts, sess.vm->scene.debug_probe_count);
+                    ok = false;
+                }
             } else {
                 logo_vm_run_frame(sess.vm, 1.0, 0.016, dummy);
             }
@@ -715,7 +872,369 @@ static int run_verify_mode(int argc, char **argv) {
         }
         session_free(&sess);
     }
+
+    /* Phase 1 + Phase 2 Unit Verification Suite (CSG, Primitives, Queries, Surface Nets) */
+    if (argc == 2) {
+        const char *csg_test =
+            "mode 3d\n"
+            "; Floor at y in [-1, 0]\n"
+            "at 0 0 0 [ box(20, 1, 20, anchor: top) ]\n"
+            "; Scoped solid with carve reaching y=-0.5 -> must NOT cut floor!\n"
+            "solid [\n"
+            "  at 0 0 0 [ box(4, 2, 2, anchor: bottom) ]\n"
+            "  carve [ at 0 0 0 [ box(2, 2, 3) ] ]\n"
+            "]\n"
+            "; Hard intersect at x=6: box(2) & sphere(1.2)\n"
+            "at 6 1 0 [\n"
+            "  solid [ box(2, 2, 2) intersect [ sphere(1.2) ] ]\n"
+            "]\n"
+            "; Pure shell + plane slice at x=-6: open-top hollow box (y in [0, 1.75])\n"
+            "at -6 0 0 [\n"
+            "  solid [\n"
+            "    shell 0.2 [ box(2, 2, 2, anchor: bottom) ]\n"
+            "    intersect [ plane([0, 1, 0], offset: 1.75) ]\n"
+            "  ]\n"
+            "]\n"
+            "; Visual-only (tag 0) + tagged target (tag 2) + paint volume\n"
+            "tag 0 [ at 0 0.5 2 [ sphere(0.4) ] ]\n"
+            "tag 2 [\n"
+            "  at 0 0.5 -3 [\n"
+            "    solid [\n"
+            "      material surface(#2244ff, rough: 0.4)\n"
+            "      sphere(0.6)\n"
+            "      paint(blend: 0.05) [\n"
+            "        material surface(#ff2200, rough: 0.3)\n"
+            "        box(2, 2, 2)\n"
+            "      ]\n"
+            "    ]\n"
+            "  ]\n"
+            "]\n"
+            "; Orient & align_up test: place box tilted along normal (0, 1, 1)\n"
+            "at 10 0 0 [ align_up(0, 1, 1)  box(1, 0.2, 1) ]\n"
+            "; Unified mesh asset operator + export\n"
+            "mesh(\"test_prop\", res: 24) [\n"
+            "  solid [\n"
+            "    material surface(#ffaa22, rough: 0.3, metallic: 0.5)\n"
+            "    box(1.6, 1.6, 1.6, round: 0.1)\n"
+            "    carve [ sphere(1.0) ]\n"
+            "    paint [ material surface(#22ddff)  box(2, 0.4, 2) ]\n"
+            "  ]\n"
+            "]\n"
+            "export_mesh(\"test_prop\", \"build/verify_baked.obj\")\n"
+            "; Pipe at (0,0,6): outer=1.0, inner=0.5, h=2.0 anchor bottom\n"
+            "at 0 0 6 [ pipe(1.0, 0.5, 2.0, anchor: bottom) ]\n"
+            "; Wedge at (6,0,6): w=2, h=2, d=2 anchor bottom\n"
+            "at 6 0 6 [ wedge(2, 2, 2, anchor: bottom) ]\n"
+            "; Hex prism at (-6,0,6): sides=6, r=1, h=2 anchor bottom\n"
+            "at -6 0 6 [ prism(6, 1.0, 2.0, anchor: bottom) ]\n"
+            "; Extruded square at (0,0,-6) & revolved cylinder at (6,0,-6)\n"
+            "at 0 0 -6 [\n"
+            "  extrude(2.0, anchor: bottom) [ pt(-1,-1) pt(1,-1) pt(1,1) pt(-1,1) ]\n"
+            "]\n"
+            "at 6 0 -6 [\n"
+            "  revolve(anchor: bottom) [ pt(0,0) pt(1,0) pt(1,2) pt(0,2) ]\n"
+            "]\n"
+            "let d_floor   = scene_dist(0, -0.25, 0)\n"
+            "let d_hole    = scene_dist(0, 0.5, 0)\n"
+            "let d_wall    = scene_dist(1.5, 0.5, 0)\n"
+            "let d_int_in  = scene_dist(6, 1, 0)\n"
+            "let d_int_out = scene_dist(6.95, 1.95, 0.95)\n"
+            "let d_sh_in   = scene_dist(-6, 1.0, 0)\n"
+            "let d_sh_wall = scene_dist(-5.1, 1.0, 0)\n"
+            "let d_sh_top  = scene_dist(-6, 1.95, 0)\n"
+            "let d_pipe_in = scene_dist(0, 1.0, 6)\n"
+            "let d_pipe_w  = scene_dist(0.75, 1.0, 6)\n"
+            "let d_wdg_lo  = scene_dist(6, 1.6, 5.2)\n"
+            "let d_wdg_hi  = scene_dist(6, 1.5, 6.8)\n"
+            "let d_prism   = scene_dist(-6, 1.0, 6)\n"
+            "let d_ext     = scene_dist(0, 1.0, -6)\n"
+            "let d_rev     = scene_dist(6.5, 1.0, -6)\n"
+            "let d_vis_ign = scene_dist(0, 0.5, 2)\n"
+            "let d_vis_all = scene_dist(0, 0.5, 2, mask: 0)\n"
+            "let ray_t     = raycast([0, 0.5, 3], [0, 0, -1], max_dist: 10, mask: 1)\n"
+            "let rhit2     = raycast_hit([0, 0.5, 3], [0, 0, -1], max_dist: 10, mask: 2)\n"
+            "let n_tilt    = scene_normal(10, 0.2, 0.2)\n"
+            "let n_floor   = scene_normal(0, 0.05, 3)\n";
+
+        ScriptSession ts = {0};
+        bool unit_ok = session_load_source(&ts, "phase1_phase2_unit.logo", csg_test, dummy);
+        if (unit_ok) {
+            double gv[18] = {0};
+            const char *gn[18] = {
+                "d_floor", "d_hole", "d_wall", "d_int_in", "d_int_out",
+                "d_sh_in", "d_sh_wall", "d_sh_top", "d_pipe_in", "d_pipe_w",
+                "d_wdg_lo", "d_wdg_hi", "d_prism", "d_ext", "d_rev",
+                "ray_t", "d_vis_ign", "d_vis_all"
+            };
+            float ny_floor = 0.0f, rhit2_t = -1.0f, rhit2_tag = 0.0f, nt_y = 0.0f, nt_z = 0.0f;
+            for (int g = 0; g < ts.vm->global_count; g++) {
+                for (int k = 0; k < 18; k++) {
+                    if (strcmp(ts.vm->globals[g].name, gn[k]) == 0) gv[k] = ts.vm->globals[g].val.num;
+                }
+                if (strcmp(ts.vm->globals[g].name, "n_floor") == 0) ny_floor = ts.vm->globals[g].val.vec[1];
+                if (strcmp(ts.vm->globals[g].name, "rhit2") == 0) {
+                    rhit2_t = ts.vm->globals[g].val.vec[3];
+                    rhit2_tag = ts.vm->globals[g].val.vec[7];
+                }
+                if (strcmp(ts.vm->globals[g].name, "n_tilt") == 0) {
+                    nt_y = ts.vm->globals[g].val.vec[1];
+                    nt_z = ts.vm->globals[g].val.vec[2];
+                }
+            }
+            bool baked_ok = (ts.vm->baked_meshes.count == 1 &&
+                             ts.vm->baked_meshes.items[0].vert_count > 100 &&
+                             ts.vm->baked_meshes.items[0].colors != NULL &&
+                             FileExists("build/verify_baked.obj"));
+            /* Verify paint changed surface color on tag-2 sphere without altering geometry */
+            SdfQueryResult pq = sdf_scene_query(&ts.vm->scene, 0.0f, 0.5f, -2.4f, 2);
+            bool paint_ok = (fabsf(pq.dist) < 0.02f && pq.r > 0.85f && pq.b < 0.15f && pq.tag == 2);
+
+            bool checks =
+                (gv[0] < -0.1)  && /* floor intact below scoped carve! */
+                (gv[1] >  0.4)  && /* doorway carved open */
+                (gv[2] < -0.2)  && /* archway side wall solid */
+                (gv[3] < -0.5)  && /* intersect center inside */
+                (gv[4] >  0.1)  && /* box corner trimmed by sphere intersect */
+                (gv[5] >  0.5)  && /* shell interior hollow */
+                (gv[6] < -0.02) && /* shell side wall solid */
+                (gv[7] >  0.15) && /* plane sliced open shell top */
+                (gv[8] >  0.4)  && /* pipe bore hollow */
+                (gv[9] < -0.1)  && /* pipe wall solid */
+                (gv[10] > 0.1)  && /* above wedge slope */
+                (gv[11] < -0.05)&& /* inside wedge high end */
+                (gv[12] < -0.5) && /* prism inside */
+                (gv[13] < -0.5) && /* extrude inside */
+                (gv[14] < -0.2) && /* revolve inside */
+                (gv[15] > 7.5 && gv[15] < 8.5) && /* mask=1 ray skips tag 0 & tag 2, hits extruded box at t~8! */
+                (gv[16] > 0.3)  && /* tag 0 visual-only sphere skipped by default mask=-1 */
+                (gv[17] < -0.3) && /* tag 0 sphere visible when mask=0 */
+                (rhit2_t > 5.2 && rhit2_t < 5.6 && rhit2_tag == 2.0f) && /* mask=2 hits tag 2 sphere at z=-2.4 (t=5.4) */
+                (nt_y > 0.65f && nt_z > 0.65f) && /* align_up tilted box normal ~(0, 0.707, 0.707) */
+                (ny_floor > 0.95f) && baked_ok && paint_ok;
+
+            if (!checks) {
+                printf("[FAIL] Orthogonal operator unit checks failed: floor=%.2f hole=%.2f sh_top=%.2f ray=%.2f vis=(%.2f,%.2f) rhit2=(%.2f,tag=%.0f) tilt=(%.2f,%.2f) baked=%d paint=%d\n",
+                       gv[0], gv[1], gv[7], gv[15], gv[16], gv[17], rhit2_t, rhit2_tag, nt_y, nt_z, baked_ok, paint_ok);
+                failures++;
+            } else {
+                printf("[PASS] Orthogonal Operators & Queries   | solid, plane, tag/mask, paint, align_up, mesh(\"test_prop\" v=%d), raycast(t=%.2f)\n",
+                       ts.vm->baked_meshes.items[0].vert_count, gv[15]);
+            }
+        } else {
+            printf("[FAIL] Phase 1+2 SDF unit script: %s\n", ts.load_err);
+            failures++;
+        }
+        session_free(&ts);
+
+        /* Surface Nets Mesher Winding & Export Verification */
+        const char *mesh_test =
+            "mode 3d\n"
+            "solid [\n"
+            "  sphere(1.2)\n"
+            "  carve [ cylinder(radius: 0.45, height: 3.0) ]\n"
+            "]\n";
+        ScriptSession ms = {0};
+        if (session_load_source(&ms, "mesh_unit.logo", mesh_test, dummy)) {
+            float bmin[3], bmax[3];
+            sdf_scene_bounds(&ms.vm->scene, bmin, bmax, 0.35f);
+            SdfMesh mesh = sdf_mesh_extract(&ms.vm->scene, bmin, bmax, 28);
+            int outward_ok = 0;
+            for (int t = 0; t < mesh.tri_count; t++) {
+                int i0 = mesh.indices[t * 3 + 0];
+                int i1 = mesh.indices[t * 3 + 1];
+                int i2 = mesh.indices[t * 3 + 2];
+                const float *p0 = &mesh.positions[i0 * 3];
+                const float *p1 = &mesh.positions[i1 * 3];
+                const float *p2 = &mesh.positions[i2 * 3];
+                float ux = p1[0] - p0[0], uy = p1[1] - p0[1], uz = p1[2] - p0[2];
+                float vx = p2[0] - p0[0], vy = p2[1] - p0[1], vz = p2[2] - p0[2];
+                float fnx = uy * vz - uz * vy;
+                float fny = uz * vx - ux * vz;
+                float fnz = ux * vy - uy * vx;
+                float cx = (p0[0] + p1[0] + p2[0]) / 3.0f;
+                float cy = (p0[1] + p1[1] + p2[1]) / 3.0f;
+                float cz = (p0[2] + p1[2] + p2[2]) / 3.0f;
+                float snx, sny, snz;
+                sdf_scene_normal(&ms.vm->scene, cx, cy, cz, &snx, &sny, &snz);
+                if (fnx * snx + fny * sny + fnz * snz > 0.0f) outward_ok++;
+            }
+            float ratio = (mesh.tri_count > 0) ? ((float)outward_ok / (float)mesh.tri_count) : 0.0f;
+            int ev = 0, et = 0;
+            bool obj_ok = sdf_export_mesh(&ms.vm->scene, "build/verify_mesh.obj", 28, NULL, NULL, &ev, &et);
+            bool stl_ok = sdf_export_mesh(&ms.vm->scene, "build/verify_mesh.stl", 28, NULL, NULL, NULL, NULL);
+            bool glb_ok = sdf_export_mesh(&ms.vm->scene, "build/verify_mesh.glb", 28, NULL, NULL, NULL, NULL);
+            bool glb_hdr_ok = false;
+            if (glb_ok) {
+                FILE *gf = fopen("build/verify_mesh.glb", "rb");
+                if (gf) {
+                    uint32_t gh[3] = {0};
+                    if (fread(gh, sizeof(uint32_t), 3, gf) == 3 && gh[0] == 0x46546C67u && gh[1] == 2u && gh[2] > 64u) {
+                        glb_hdr_ok = true;
+                    }
+                    fclose(gf);
+                }
+            }
+            if (mesh.vert_count > 100 && mesh.tri_count > 200 && ratio > 0.98f && obj_ok && stl_ok && glb_hdr_ok) {
+                printf("[PASS] Phase 2 Surface Nets Mesher      | verts=%d tris=%d outward=%.1f%% (.obj/.stl/.glb exported)\n",
+                       mesh.vert_count, mesh.tri_count, ratio * 100.0f);
+            } else {
+                printf("[FAIL] Phase 2 Surface Nets Mesher      | verts=%d tris=%d outward=%.1f%% obj=%d stl=%d glb=%d\n",
+                       mesh.vert_count, mesh.tri_count, ratio * 100.0f, obj_ok, stl_ok, glb_hdr_ok);
+                failures++;
+            }
+            sdf_mesh_free(&mesh);
+        } else {
+            printf("[FAIL] Phase 2 mesh unit script: %s\n", ms.load_err);
+            failures++;
+        }
+        session_free(&ms);
+
+        /* 7 New Orthogonal Operators Unit Suite: domain, loft, mesh_raycast, 2D CSG */
+        const char *adv_test =
+            "mode 3d\n"
+            "; 1. Finite repeat domain (3 spheres along X at -3, 0, +3 in 1 prim slot)\n"
+            "at 0 0 0 [ domain(repeat: [3, 0, 0], count: [3, 0, 0]) [ sphere(0.5) ] ]\n"
+            "; 2. Radial repeat domain (6 spheres around Y at radius 2.0 centered at z=8)\n"
+            "at 0 0 8 [ domain(radial: 6, radius: 2.0) [ sphere(0.4) ] ]\n"
+            "; 3. Non-uniform scale domain at x=10 (stretched sphere [2, 1, 0.5])\n"
+            "at 10 0 0 [ domain(scale: [2, 1, 0.5]) [ sphere(1.0) ] ]\n"
+            "; 4. Mirror domain at z=-8 (box at local x=+2 mirrored to x=-2)\n"
+            "at 0 0 -8 [ domain(mirror: \"x\") [ box(1.0, 1.0, 1.0) ] ]\n"
+            "; 5. Loft square -> small hexagon along +Z from (0,5,0) to (0,5,2)\n"
+            "at 0 5 0 [\n"
+            "  loft [\n"
+            "    section [ pt(-1,-1) pt(1,-1) pt(1,1) pt(-1,1) ]\n"
+            "    fd 2.0\n"
+            "    section [ pt(0.5,0) pt(0.25,0.433) pt(-0.25,0.433) pt(-0.5,0) pt(-0.25,-0.433) pt(0.25,-0.433) ]\n"
+            "  ]\n"
+            "]\n"
+            "; 6. Baked mesh + external .obj + exported .glb raycast tests\n"
+            "mesh(\"unit_cube\", res: 20) [ box(2, 2, 2) ]\n"
+            "at 0 0 0 [ model(\"unit_cube\", scale: 1.0) ]\n"
+            "let d_rep0   = scene_dist(0, 0, 0)\n"
+            "let d_rep1   = scene_dist(3, 0, 0)\n"
+            "let d_rep_gap= scene_dist(1.5, 0, 0)\n"
+            "let d_rep_end= scene_dist(-6.0, 0, 0)\n"
+            "let d_rad0   = scene_dist(2.0, 0, 8.0)\n"
+            "let d_rad60  = scene_dist(1.0, 0, 8.0 + 1.732)\n"
+            "let d_sc_in  = scene_dist(11.7, 0, 0)\n"
+            "let d_sc_out = scene_dist(10.0, 0, 0.8)\n"
+            "let d_loft_a = scene_dist(0.75, 5.0, 0.2)\n"
+            "let d_loft_b = scene_dist(0.75, 5.0, 1.9)\n"
+            "let d_loft_c = scene_dist(0.0, 5.0, 1.0)\n"
+            "let mh_baked = mesh_raycast([0, 0, 5], [0, 0, -1], max_dist: 10)\n"
+            "let mh_obj   = mesh_raycast(\"examples/models/gothic_pillar.obj\", [0, 1.0, 4], [0, 0, -1], max_dist: 10)\n"
+            "let mh_glb   = mesh_raycast(\"build/verify_mesh.glb\", [0, 0, 5], [0, 0, -1], max_dist: 10)\n";
+
+        ScriptSession as = {0};
+        if (session_load_source(&as, "advanced_ops_unit.logo", adv_test, dummy)) {
+            double av[11] = {0};
+            const char *an[11] = {
+                "d_rep0", "d_rep1", "d_rep_gap", "d_rep_end", "d_rad0", "d_rad60",
+                "d_sc_in", "d_sc_out", "d_loft_a", "d_loft_b", "d_loft_c"
+            };
+            float t_baked = -1, t_obj = -1, t_glb = -1;
+            for (int g = 0; g < as.vm->global_count; g++) {
+                for (int k = 0; k < 11; k++) {
+                    if (strcmp(as.vm->globals[g].name, an[k]) == 0) av[k] = as.vm->globals[g].val.num;
+                }
+                if (strcmp(as.vm->globals[g].name, "mh_baked") == 0) t_baked = as.vm->globals[g].val.vec[3];
+                if (strcmp(as.vm->globals[g].name, "mh_obj") == 0)   t_obj   = as.vm->globals[g].val.vec[3];
+                if (strcmp(as.vm->globals[g].name, "mh_glb") == 0)   t_glb   = as.vm->globals[g].val.vec[3];
+            }
+            bool ok_adv =
+                (av[0] < -0.4 && av[1] < -0.4 && av[2] > 0.8 && av[3] > 2.0) &&
+                (av[4] < -0.3 && av[5] < -0.3) &&
+                (av[6] < -0.05 && av[7] > 0.1) &&
+                (av[8] < -0.05 && av[9] > 0.1 && av[10] < -0.3) &&
+                (t_baked > 3.7f && t_baked < 4.3f) &&
+                (t_obj > 0.5f && t_obj < 6.0f) &&
+                (t_glb > 3.4f && t_glb < 4.4f);
+            if (ok_adv) {
+                printf("[PASS] Domain, Loft & Mesh Raycast      | repeat/radial/scale/loft exact; mesh_raycast(baked=%.2f, obj=%.2f, glb=%.2f)\n",
+                       t_baked, t_obj, t_glb);
+            } else {
+                printf("[FAIL] Domain, Loft & Mesh Raycast      | rep=(%.2f,%.2f,%.2f,%.2f) rad=(%.2f,%.2f) sc=(%.2f,%.2f) loft=(%.2f,%.2f,%.2f) mhit=(%.2f,%.2f,%.2f)\n",
+                       av[0], av[1], av[2], av[3], av[4], av[5], av[6], av[7], av[8], av[9], av[10], t_baked, t_obj, t_glb);
+                failures++;
+            }
+        } else {
+            printf("[FAIL] Advanced ops unit script: %s\n", as.load_err);
+            failures++;
+        }
+        session_free(&as);
+
+        /* 2D CSG Operators Unit Check */
+        const char *csg2d_test =
+            "mode 2d\n"
+            "solid [\n"
+            "  color #38bdf8  circle(70)\n"
+            "  smooth 18 [ at 60 0 [ circle(45) ] ]\n"
+            "  carve [ circle(28) ]\n"
+            "  paint(blend: 6) [ color #f472b6  rect(180, 26) ]\n"
+            "]\n";
+        ScriptSession c2 = {0};
+        if (session_load_source(&c2, "csg2d_unit.logo", csg2d_test, dummy)) {
+            int n_push = 0, n_pop = 0, n_carve = 0, n_smooth = 0, n_paint = 0;
+            for (int i = 0; i < c2.vm->scene.prim2d_count; i++) {
+                int op = c2.vm->scene.prims2d[i].op_type;
+                if (op == OP3D_GROUP_PUSH) n_push++;
+                else if (op == OP3D_GROUP_POP) n_pop++;
+                else if (op == OP3D_CARVE) n_carve++;
+                else if (op == OP3D_SMOOTH_UNION) n_smooth++;
+                else if (op == OP3D_PAINT) n_paint++;
+            }
+            if (n_push == 1 && n_pop == 1 && n_carve == 1 && n_smooth == 1 && n_paint == 1) {
+                printf("[PASS] 2D CSG Operators                 | solid/smooth/carve/paint emitted (%d 2D ops)\n",
+                       c2.vm->scene.prim2d_count);
+            } else {
+                printf("[FAIL] 2D CSG Operators                 | push=%d pop=%d carve=%d smooth=%d paint=%d\n",
+                       n_push, n_pop, n_carve, n_smooth, n_paint);
+                failures++;
+            }
+        } else {
+            printf("[FAIL] 2D CSG unit script: %s\n", c2.load_err);
+            failures++;
+        }
+        session_free(&c2);
+    }
+
     return failures == 0 ? 0 : 1;
+}
+
+/* Headless CLI Surface Nets Mesh Export: --export <script.logo> <out.obj|out.stl> [--res N] */
+static int run_export_mode(int argc, char **argv) {
+    if (argc < 4) {
+        fprintf(stderr, "Usage: turtlefx --export <script.logo> <out.obj|out.stl> [--res N]\n");
+        return 1;
+    }
+    const char *script_path = argv[2];
+    const char *out_path    = argv[3];
+    int res = 48;
+    for (int i = 4; i < argc; i++) {
+        if ((strcmp(argv[i], "--res") == 0 || strcmp(argv[i], "-res") == 0) && i + 1 < argc) {
+            res = atoi(argv[++i]);
+        }
+    }
+    LogoHostInput dummy = {0};
+    dummy.view_w = 1280;
+    dummy.view_h = 720;
+    ScriptSession sess = {0};
+    if (!session_load(&sess, script_path, dummy)) {
+        fprintf(stderr, "[EXPORT ERROR] %s\n", sess.load_err);
+        session_free(&sess);
+        return 1;
+    }
+    logo_vm_run_frame(sess.vm, 0.0, 0.016, dummy);
+    int verts = 0, tris = 0;
+    bool ok = sdf_export_mesh(&sess.vm->scene, out_path, res, NULL, NULL, &verts, &tris);
+    session_free(&sess);
+    if (!ok) {
+        fprintf(stderr, "[EXPORT ERROR] Failed to extract/write mesh to %s\n", out_path);
+        return 1;
+    }
+    printf("[EXPORT] %s -> %s (res=%d, verts=%d, tris=%d)\n", script_path, out_path, res, verts, tris);
+    return 0;
 }
 
 /* GPU shader compile & render smoke test: --render-test */
@@ -728,11 +1247,14 @@ static int run_render_test(void) {
 
     bool shaders_ok = IsShaderValid(renderer.sh_2d) &&
                       IsShaderValid(renderer.sh_3d) &&
+                      IsShaderValid(renderer.sh_shadow) &&
+                      IsShaderValid(renderer.sh_model) &&
                       IsShaderValid(renderer.sh_bloom_extract) &&
                       IsShaderValid(renderer.sh_blur) &&
                       IsShaderValid(renderer.sh_post);
-    printf("Shaders valid: 2D=%d 3D=%d BloomExtract=%d Blur=%d Post=%d\n",
+    printf("Shaders valid: 2D=%d 3D=%d Shadow=%d Model=%d BloomExtract=%d Blur=%d Post=%d\n",
            IsShaderValid(renderer.sh_2d), IsShaderValid(renderer.sh_3d),
+           IsShaderValid(renderer.sh_shadow), IsShaderValid(renderer.sh_model),
            IsShaderValid(renderer.sh_bloom_extract), IsShaderValid(renderer.sh_blur),
            IsShaderValid(renderer.sh_post));
 
@@ -796,7 +1318,65 @@ static int run_render_test(void) {
             UnloadImage(imgL);
             printf("[RENDERED] %s (walk left) -> build/preview_7_left.png\n", BUILTIN_EXAMPLES[i]);
         }
+        if (strstr(BUILTIN_EXAMPLES[i], "09_advanced_operators.logo") != NULL) {
+            if (!IsShaderValid(renderer.sh_3d_custom)) {
+                printf("[FAIL] Inline sdf_shader/material_shader failed to compile in Example 9!\n");
+                failures++;
+            } else {
+                printf("[PASS] Inline sdf_shader + material_shader compiled cleanly\n");
+            }
+        }
         session_free(&sess);
+    }
+
+    /* Verify exported .glb loads cleanly via raylib LoadModel (cgltf) */
+    if (FileExists("build/verify_mesh.glb")) {
+        Model gm = LoadModel("build/verify_mesh.glb");
+        if (gm.meshCount > 0 && gm.meshes[0].vertexCount > 50 && gm.meshes[0].triangleCount > 50) {
+            printf("[PASS] Exported GLB reload check (cgltf) -> verts=%d tris=%d\n",
+                   gm.meshes[0].vertexCount, gm.meshes[0].triangleCount);
+        } else {
+            printf("[FAIL] Exported GLB failed LoadModel check!\n");
+            failures++;
+        }
+        UnloadModel(gm);
+    }
+
+    /* Render dedicated 2D CSG showcase preview */
+    {
+        const char *csg2d_demo =
+            "mode 2d\n"
+            "clear #0b1020\n"
+            "fx bloom(0.45, radius: 8)\n"
+            "at -230 0 [\n"
+            "  solid [\n"
+            "    glow 0.55  color #38bdf8  circle(95)\n"
+            "    smooth 32 [ at -105 0 [ color #a855f7  circle(74) ] ]\n"
+            "    carve [ at -230 0 [ circle(38) ]  at -105 0 [ rect(42, 42) ] ]\n"
+            "    paint(blend: 8) [ color #facc15  at -168 0 [ rect(320, 22) ] ]\n"
+            "  ]\n"
+            "]\n"
+            "at 185 0 [\n"
+            "  shell 14 [\n"
+            "    glow 0.6  color #34d399  rect(170, 170)\n"
+            "    intersect [ color #22d3ee  circle(108) ]\n"
+            "  ]\n"
+            "  solid [\n"
+            "    glow 0.45  color #fb7185  circle(54)\n"
+            "    smooth_carve 12 [ at 212 22 [ circle(40) ] ]\n"
+            "  ]\n"
+            "]\n";
+        ScriptSession s2 = {0};
+        if (session_load_source(&s2, "preview_2d_csg.logo", csg2d_demo, input)) {
+            logo_vm_run_frame(s2.vm, 0.0, 0.016, input);
+            renderer_draw_to(&renderer, &s2.vm->scene, 960, 540, 0.0, &out_rt);
+            Image img2 = LoadImageFromTexture(out_rt.texture);
+            ImageFlipVertical(&img2);
+            ExportImage(img2, "build/preview_2d_csg.png");
+            UnloadImage(img2);
+            printf("[RENDERED] 2D CSG showcase -> build/preview_2d_csg.png\n");
+            session_free(&s2);
+        }
     }
 
     /* Also render visual -debug mode previews (2D mid-stroke + 3D mid-build) */
@@ -858,6 +1438,31 @@ static int run_render_test(void) {
                 ExportImage(dimg, "build/preview_debug_actors.png");
                 UnloadImage(dimg);
                 printf("[RENDERED] %s (-debug actors) -> build/preview_debug_actors.png\n", BUILTIN_EXAMPLES[6]);
+                session_free(&ds);
+            }
+        }
+        /* Also capture -debug query probes & BVH bounding spheres on 09_advanced_operators.logo! */
+        {
+            ScriptSession ds = {0};
+            if (session_load(&ds, BUILTIN_EXAMPLES[8], input)) {
+                logo_vm_run_frame(ds.vm, 1.5, 0.016, input);
+                DebugState dst = {
+                    .enabled = true, .paused = false,
+                    .sim_time = 1.5, .sim_scale = 0.15, .sim_frame = 90,
+                    .last_dt_sim = 0.0025, .last_dt_real = 0.0167,
+                    .draw_step_f = (double)ds.vm->scene.total_draw_ops, .draw_rate = 6.0
+                };
+                DebugCursorInfo cur = {0};
+                build_debug_scene_slice(&ds.vm->scene, dbg_slice, dst.draw_step_f, &cur);
+                renderer_draw_to(&renderer, dbg_slice, 960, 540, dst.sim_time, &out_rt);
+                BeginTextureMode(out_rt);
+                    draw_debug_overlays(&ds.vm->scene, &dst, &cur, 960, 540);
+                EndTextureMode();
+                Image dimg = LoadImageFromTexture(out_rt.texture);
+                ImageFlipVertical(&dimg);
+                ExportImage(dimg, "build/preview_debug_probes.png");
+                UnloadImage(dimg);
+                printf("[RENDERED] %s (-debug probes+BVH) -> build/preview_debug_probes.png\n", BUILTIN_EXAMPLES[8]);
                 session_free(&ds);
             }
         }
@@ -991,6 +1596,7 @@ static int run_make_media(void) {
     printf("[MEDIA] Rendered %d video frames -> build/demo_frames/\n", frame_idx);
     return 0;
 }
+#endif /* !__EMSCRIPTEN__ */
 
 /* ============================================================================
  *  Shared Interactive App State (Desktop Loop + Emscripten/WASM Main Loop)
@@ -1094,6 +1700,8 @@ static void update_draw_frame(void) {
         if (IsKeyPressed(KEY_FIVE))  { session_load(&g_app.sess, BUILTIN_EXAMPLES[4], g_app.input); reloaded = true; }
         if (IsKeyPressed(KEY_SIX))   { session_load(&g_app.sess, BUILTIN_EXAMPLES[5], g_app.input); reloaded = true; }
         if (IsKeyPressed(KEY_SEVEN)) { session_load(&g_app.sess, BUILTIN_EXAMPLES[6], g_app.input); reloaded = true; }
+        if (IsKeyPressed(KEY_EIGHT)) { session_load(&g_app.sess, BUILTIN_EXAMPLES[7], g_app.input); reloaded = true; }
+        if (IsKeyPressed(KEY_NINE))  { session_load(&g_app.sess, BUILTIN_EXAMPLES[8], g_app.input); reloaded = true; }
         if (IsKeyPressed(KEY_R) && !g_app.sess.is_memory_script) {
             session_load(&g_app.sess, g_app.sess.path, g_app.input);
             reloaded = true;
@@ -1218,7 +1826,7 @@ static void update_draw_frame(void) {
             snprintf(line1, sizeof(line1), "TurtleFX%s  |  %.110s  |  Mode: %s  |  Prims: %d  |  %d FPS",
                      g_app.dbg.enabled ? " [DEBUG]" : "", g_app.sess.path, mode_name(sc->mode), prims, GetFPS());
             DrawText(line1, 24, 20, 16, (Color){230, 240, 255, 255});
-            DrawText("[1] Retro [2] 2D [3] 3D [4] Retro3D [5] Shader [6] Actors [7] Hades Iso  [F5] Debug [R] Reload [H] HUD [F12] Shot",
+            DrawText("[1] Retro [2] 2D [3] 3D [4] Retro3D [5] Shader [6] Actors [7] Hades [8] CSG [9] Adv  [F5] Debug [R] Reload [H] HUD",
                      24, 44, 13, (Color){155, 175, 210, 255});
         }
 
@@ -1244,6 +1852,9 @@ int main(int argc, char **argv) {
 #ifndef __EMSCRIPTEN__
     if (argc >= 2 && strcmp(argv[1], "--verify") == 0) {
         return run_verify_mode(argc, argv);
+    }
+    if (argc >= 2 && strcmp(argv[1], "--export") == 0) {
+        return run_export_mode(argc, argv);
     }
     if (argc >= 2 && strcmp(argv[1], "--render-test") == 0) {
         return run_render_test();

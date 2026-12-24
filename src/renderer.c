@@ -75,6 +75,65 @@ static Shader load_shader_compat(const char *vs, const char *fs) {
 #endif
 }
 
+static char *splice_glsl_section(const char *src, const char *begin_tag,
+                                 const char *end_tag, const char *replacement) {
+    if (!src) return NULL;
+    const char *b = strstr(src, begin_tag);
+    const char *e = b ? strstr(b, end_tag) : NULL;
+    if (!b || !e || !replacement || !replacement[0]) {
+        size_t len = strlen(src);
+        char *cp = (char *)malloc(len + 1);
+        if (cp) memcpy(cp, src, len + 1);
+        return cp;
+    }
+    const char *after = e + strlen(end_tag);
+    size_t pre_len  = (size_t)(b - src);
+    size_t rep_len  = strlen(replacement);
+    size_t post_len = strlen(after);
+    char *out = (char *)malloc(pre_len + rep_len + post_len + 3);
+    if (!out) return NULL;
+    memcpy(out, src, pre_len);
+    memcpy(out + pre_len, replacement, rep_len);
+    out[pre_len + rep_len] = '\n';
+    memcpy(out + pre_len + rep_len + 1, after, post_len + 1);
+    return out;
+}
+
+static Shader ensure_3d_shader(LogoRenderer *r, const SceneIR *s) {
+    bool has_sdf = (s->sdf_shader_code && s->sdf_shader_code[0]);
+    bool has_mat = (s->mat_shader_code && s->mat_shader_code[0]);
+    if (!has_sdf && !has_mat) return r->sh_3d;
+
+    uint64_t h = 14695981039346656037ULL;
+    if (has_sdf) h ^= fnv1a_hash(s->sdf_shader_code);
+    h *= 1099511628211ULL;
+    if (has_mat) h ^= fnv1a_hash(s->mat_shader_code);
+
+    if (r->sh_3d_custom.id != 0 && r->custom_3d_hash == h) {
+        return IsShaderValid(r->sh_3d_custom) ? r->sh_3d_custom : r->sh_3d;
+    }
+
+    if (r->sh_3d_custom.id != 0) {
+        UnloadShader(r->sh_3d_custom);
+        r->sh_3d_custom = (Shader){0};
+    }
+    r->custom_3d_hash = h;
+
+    char *step1 = splice_glsl_section(FRAG_SCENE_3D, "/*__BEGIN_USER_SDF__*/",
+                                      "/*__END_USER_SDF__*/",
+                                      has_sdf ? s->sdf_shader_code : NULL);
+    char *step2 = splice_glsl_section(step1 ? step1 : FRAG_SCENE_3D,
+                                      "/*__BEGIN_USER_MAT__*/",
+                                      "/*__END_USER_MAT__*/",
+                                      has_mat ? s->mat_shader_code : NULL);
+    free(step1);
+    if (step2) {
+        r->sh_3d_custom = load_shader_compat(NULL, step2);
+        free(step2);
+    }
+    return IsShaderValid(r->sh_3d_custom) ? r->sh_3d_custom : r->sh_3d;
+}
+
 static void ensure_custom_shader(LogoRenderer *r, const SceneIR *s, double time_sec) {
     if (!s->custom_shader_enabled) return;
 
@@ -199,7 +258,7 @@ static Color ascii_pixel_color(char c) {
     }
 }
 
-static Texture2D rasterize_inline_sprite(const char *art) {
+static Image rasterize_inline_image(const char *art) {
     /* First pass: measure bounding rows/cols (ignoring empty leading/trailing lines) */
     int max_w = 0, h = 0;
     const char *p = art;
@@ -214,7 +273,7 @@ static Texture2D rasterize_inline_sprite(const char *art) {
         }
         if (*p == '\n') p++;
     }
-    if (max_w <= 0 || h <= 0) return (Texture2D){0};
+    if (max_w <= 0 || h <= 0) return (Image){0};
 
     Image img = GenImageColor(max_w, h, BLANK);
     int row = 0;
@@ -233,11 +292,55 @@ static Texture2D rasterize_inline_sprite(const char *art) {
         }
         if (*p == '\n') p++;
     }
+    return img;
+}
+
+static Texture2D rasterize_inline_sprite(const char *art) {
+    Image img = rasterize_inline_image(art);
+    if (!img.data) return (Texture2D){0};
     Texture2D tex = LoadTextureFromImage(img);
     SetTextureFilter(tex, TEXTURE_FILTER_POINT);
     SetTextureWrap(tex, TEXTURE_WRAP_CLAMP);
     UnloadImage(img);
     return tex;
+}
+
+static void update_mat_atlas(LogoRenderer *r, const SceneIR *s) {
+    int cnt = s->mat_texture_count;
+    if (cnt > SCENE_MAX_MAT_TEXTURES) cnt = SCENE_MAX_MAT_TEXTURES;
+    for (int i = 0; i < cnt; i++) {
+        const MatTextureDesc *d = &s->mat_textures[i];
+        const char *key = (d->inline_art && d->inline_art[0]) ? d->inline_art : d->path;
+        if (!key || !key[0]) continue;
+        uint64_t h = fnv1a_hash(key);
+        if (r->mat_atlas_hashes[i] == h) continue;
+
+        Image img = {0};
+        if (d->inline_art && d->inline_art[0]) {
+            img = rasterize_inline_image(d->inline_art);
+        } else if (FileExists(d->path)) {
+            img = LoadImage(d->path);
+        }
+        if (!img.data) {
+            img = GenImageColor(MAT_ATLAS_TILE, MAT_ATLAS_TILE, WHITE);
+        } else {
+            ImageFormat(&img, PIXELFORMAT_UNCOMPRESSED_R8G8B8A8);
+            if (img.width != MAT_ATLAS_TILE || img.height != MAT_ATLAS_TILE) {
+                ImageResizeNN(&img, MAT_ATLAS_TILE, MAT_ATLAS_TILE);
+            }
+        }
+        int col = i % MAT_ATLAS_COLS;
+        int row = i / MAT_ATLAS_COLS;
+        Rectangle rec = {
+            (float)(col * MAT_ATLAS_TILE),
+            (float)(row * MAT_ATLAS_TILE),
+            (float)MAT_ATLAS_TILE,
+            (float)MAT_ATLAS_TILE
+        };
+        UpdateTextureRec(r->mat_atlas, rec, img.data);
+        UnloadImage(img);
+        r->mat_atlas_hashes[i] = h;
+    }
 }
 
 static Texture2D get_sprite_texture(LogoRenderer *r, const PrimSprite *sp) {
@@ -273,10 +376,85 @@ static Texture2D get_sprite_texture(LogoRenderer *r, const PrimSprite *sp) {
     return slot->tex;
 }
 
-static Model *get_cached_model(LogoRenderer *r, const char *path) {
+static Model build_model_from_baked(const BakedMeshAsset *a, Shader sh_model) {
+    Mesh mesh = {0};
+    if (a->vert_count <= 65535) {
+        mesh.vertexCount   = a->vert_count;
+        mesh.triangleCount = a->tri_count;
+        mesh.vertices  = (float *)MemAlloc((unsigned int)(a->vert_count * 3 * sizeof(float)));
+        mesh.normals   = (float *)MemAlloc((unsigned int)(a->vert_count * 3 * sizeof(float)));
+        mesh.texcoords = (float *)MemAlloc((unsigned int)(a->vert_count * 2 * sizeof(float)));
+        mesh.colors    = (unsigned char *)MemAlloc((unsigned int)(a->vert_count * 4));
+        mesh.indices   = (unsigned short *)MemAlloc((unsigned int)(a->tri_count * 3 * sizeof(unsigned short)));
+        memcpy(mesh.vertices, a->positions, (size_t)a->vert_count * 3 * sizeof(float));
+        memcpy(mesh.normals,  a->normals,   (size_t)a->vert_count * 3 * sizeof(float));
+        memset(mesh.texcoords, 0, (size_t)a->vert_count * 2 * sizeof(float));
+        if (a->colors) memcpy(mesh.colors, a->colors, (size_t)a->vert_count * 4);
+        else           memset(mesh.colors, 255, (size_t)a->vert_count * 4);
+        for (int i = 0; i < a->tri_count * 3; i++) {
+            mesh.indices[i] = (unsigned short)a->indices[i];
+        }
+    } else {
+        int vc = a->tri_count * 3;
+        mesh.vertexCount   = vc;
+        mesh.triangleCount = a->tri_count;
+        mesh.vertices  = (float *)MemAlloc((unsigned int)(vc * 3 * sizeof(float)));
+        mesh.normals   = (float *)MemAlloc((unsigned int)(vc * 3 * sizeof(float)));
+        mesh.texcoords = (float *)MemAlloc((unsigned int)(vc * 2 * sizeof(float)));
+        mesh.colors    = (unsigned char *)MemAlloc((unsigned int)(vc * 4));
+        memset(mesh.texcoords, 0, (size_t)vc * 2 * sizeof(float));
+        for (int i = 0; i < vc; i++) {
+            int idx = a->indices[i];
+            memcpy(&mesh.vertices[i * 3], &a->positions[idx * 3], 3 * sizeof(float));
+            memcpy(&mesh.normals[i * 3],  &a->normals[idx * 3],   3 * sizeof(float));
+            if (a->colors) memcpy(&mesh.colors[i * 4], &a->colors[idx * 4], 4);
+            else { mesh.colors[i * 4 + 0] = 255; mesh.colors[i * 4 + 1] = 255; mesh.colors[i * 4 + 2] = 255; mesh.colors[i * 4 + 3] = 255; }
+        }
+    }
+    UploadMesh(&mesh, false);
+    Model mod = LoadModelFromMesh(mesh);
+    for (int m = 0; m < mod.materialCount; m++) {
+        mod.materials[m].shader = sh_model;
+    }
+    return mod;
+}
+
+static Model *get_cached_model(LogoRenderer *r, const SceneIR *s, const char *path) {
     if (!path || !path[0]) return NULL;
+
+    /* 1. Check in-memory baked `mesh "id" [...]` assets first */
+    if (s && s->baked_meshes) {
+        for (int b = 0; b < s->baked_meshes->count; b++) {
+            const BakedMeshAsset *asset = &s->baked_meshes->items[b];
+            if (strcmp(asset->name, path) == 0 && asset->vert_count > 0 && asset->tri_count > 0) {
+                CachedModel *slot = NULL;
+                for (int i = 0; i < r->model_cache_count; i++) {
+                    if (r->model_cache[i].is_baked && strcmp(r->model_cache[i].path, path) == 0) {
+                        slot = &r->model_cache[i];
+                        break;
+                    }
+                }
+                if (!slot) {
+                    if (r->model_cache_count >= RENDERER_MAX_CACHED_MODELS) return NULL;
+                    slot = &r->model_cache[r->model_cache_count++];
+                    memset(slot, 0, sizeof(*slot));
+                    snprintf(slot->path, sizeof(slot->path), "%s", path);
+                    slot->is_baked = true;
+                }
+                if (!slot->loaded || slot->baked_version != asset->version) {
+                    if (slot->loaded) UnloadModel(slot->model);
+                    slot->model = build_model_from_baked(asset, r->sh_model);
+                    slot->loaded = (slot->model.meshCount > 0);
+                    slot->baked_version = asset->version;
+                }
+                return slot->loaded ? &slot->model : NULL;
+            }
+        }
+    }
+
+    /* 2. External .obj / .glb file cache */
     for (int i = 0; i < r->model_cache_count; i++) {
-        if (strcmp(r->model_cache[i].path, path) == 0) {
+        if (!r->model_cache[i].is_baked && strcmp(r->model_cache[i].path, path) == 0) {
             return r->model_cache[i].loaded ? &r->model_cache[i].model : NULL;
         }
     }
@@ -305,15 +483,26 @@ void renderer_init(LogoRenderer *r) {
     r->sh_post          = load_shader_compat(NULL, FRAG_POST);
     r->sh_billboard     = load_shader_compat(NULL, FRAG_BILLBOARD_CUTOUT);
     r->sh_model         = load_shader_compat(VERT_MODEL_LIT, FRAG_MODEL_LIT);
+    r->sh_shadow        = load_shader_compat(VERT_SHADOW, FRAG_SHADOW);
 
     Image white = GenImageColor(1, 1, WHITE);
     r->white_tex = LoadTextureFromImage(white);
     UnloadImage(white);
 
     r->prim2d_tex = make_float_data_tex(SCENE_MAX_2D_PRIMS, 4);
-    r->prim3d_tex = make_float_data_tex(SCENE_MAX_3D_PRIMS, 5);
+    r->prim3d_tex = make_float_data_tex(SCENE_MAX_3D_PRIMS, 12);
     r->prim2d_buf = (float *)calloc((size_t)SCENE_MAX_2D_PRIMS * 4 * 4, sizeof(float));
-    r->prim3d_buf = (float *)calloc((size_t)SCENE_MAX_3D_PRIMS * 5 * 4, sizeof(float));
+    r->prim3d_buf = (float *)calloc((size_t)SCENE_MAX_3D_PRIMS * 12 * 4, sizeof(float));
+
+    Image atlas_img = GenImageColor(MAT_ATLAS_COLS * MAT_ATLAS_TILE, MAT_ATLAS_ROWS * MAT_ATLAS_TILE, WHITE);
+    r->mat_atlas = LoadTextureFromImage(atlas_img);
+    SetTextureFilter(r->mat_atlas, TEXTURE_FILTER_POINT);
+    SetTextureWrap(r->mat_atlas, TEXTURE_WRAP_CLAMP);
+    UnloadImage(atlas_img);
+
+    r->shadow_rt = LoadRenderTexture(1024, 1024);
+    SetTextureFilter(r->shadow_rt.texture, TEXTURE_FILTER_POINT);
+    SetTextureWrap(r->shadow_rt.texture, TEXTURE_WRAP_CLAMP);
 }
 
 void renderer_shutdown(LogoRenderer *r) {
@@ -324,6 +513,8 @@ void renderer_shutdown(LogoRenderer *r) {
     UnloadShader(r->sh_post);
     UnloadShader(r->sh_billboard);
     UnloadShader(r->sh_model);
+    UnloadShader(r->sh_shadow);
+    if (r->sh_3d_custom.id != 0) UnloadShader(r->sh_3d_custom);
     if (r->sh_custom.id != 0) UnloadShader(r->sh_custom);
     for (int i = 0; i < r->tex_cache_count; i++) {
         if (r->tex_cache[i].loaded) UnloadTexture(r->tex_cache[i].tex);
@@ -334,6 +525,8 @@ void renderer_shutdown(LogoRenderer *r) {
     UnloadTexture(r->white_tex);
     UnloadTexture(r->prim2d_tex);
     UnloadTexture(r->prim3d_tex);
+    UnloadTexture(r->mat_atlas);
+    if (r->shadow_rt.id != 0) UnloadRenderTexture(r->shadow_rt);
     if (r->scene_rt.id != 0) UnloadRenderTexture(r->scene_rt);
     if (r->post_rt.id != 0) UnloadRenderTexture(r->post_rt);
     if (r->bloom_a.id != 0) UnloadRenderTexture(r->bloom_a);
@@ -356,7 +549,7 @@ static void upload_prims2d(LogoRenderer *r, const SceneIR *s) {
         row0[0] = (float)p->type; row0[1] = p->x0; row0[2] = p->y0; row0[3] = p->x1;
         row1[0] = p->y1;          row1[1] = p->x2; row1[2] = p->y2; row1[3] = p->radius;
         row2[0] = p->r;           row2[1] = p->g;  row2[2] = p->b;  row2[3] = p->a;
-        row3[0] = p->glow;        row3[1] = (float)p->blend; row3[2] = 0; row3[3] = 0;
+        row3[0] = p->glow;        row3[1] = (float)p->blend; row3[2] = p->smooth_k; row3[3] = (float)p->op_type;
     }
     if (n > 0) UpdateTexture(r->prim2d_tex, r->prim2d_buf);
 }
@@ -366,20 +559,60 @@ static void upload_prims3d(LogoRenderer *r, const SceneIR *s) {
     int stride = SCENE_MAX_3D_PRIMS * 4;
     for (int i = 0; i < n; i++) {
         const Prim3D *p = &s->prims3d[i];
-        float *row0 = r->prim3d_buf + 0 * stride + i * 4;
-        float *row1 = r->prim3d_buf + 1 * stride + i * 4;
-        float *row2 = r->prim3d_buf + 2 * stride + i * 4;
-        float *row3 = r->prim3d_buf + 3 * stride + i * 4;
-        float *row4 = r->prim3d_buf + 4 * stride + i * 4;
+        float *row0  = r->prim3d_buf +  0 * stride + i * 4;
+        float *row1  = r->prim3d_buf +  1 * stride + i * 4;
+        float *row2  = r->prim3d_buf +  2 * stride + i * 4;
+        float *row3  = r->prim3d_buf +  3 * stride + i * 4;
+        float *row4  = r->prim3d_buf +  4 * stride + i * 4;
+        float *row5  = r->prim3d_buf +  5 * stride + i * 4;
+        float *row6  = r->prim3d_buf +  6 * stride + i * 4;
+        float *row7  = r->prim3d_buf +  7 * stride + i * 4;
+        float *row8  = r->prim3d_buf +  8 * stride + i * 4;
+        float *row9  = r->prim3d_buf +  9 * stride + i * 4;
+        float *row10 = r->prim3d_buf + 10 * stride + i * 4;
 
-        row0[0] = (float)p->type; row0[1] = p->px; row0[2] = p->py; row0[3] = p->pz;
-        row1[0] = p->fx;          row1[1] = p->fy; row1[2] = p->fz; row1[3] = p->p0;
-        row2[0] = p->ux;          row2[1] = p->uy; row2[2] = p->uz; row2[3] = p->p1;
-        row3[0] = p->r;           row3[1] = p->g;  row3[2] = p->b;  row3[3] = p->p2;
-        row4[0] = (float)p->mat_type;
-        row4[1] = p->mat_param;
-        row4[2] = p->smooth_k;
-        row4[3] = (float)p->op_type;
+        row0[0]  = (float)p->type; row0[1]  = p->px; row0[2]  = p->py; row0[3]  = p->pz;
+        row1[0]  = p->fx;          row1[1]  = p->fy; row1[2]  = p->fz; row1[3]  = p->p0;
+        row2[0]  = p->ux;          row2[1]  = p->uy; row2[2]  = p->uz; row2[3]  = p->p1;
+        row3[0]  = p->r;           row3[1]  = p->g;  row3[2]  = p->b;  row3[3]  = p->p2;
+        row4[0]  = (float)p->mat_type;
+        row4[1]  = p->mat_param;
+        row4[2]  = p->smooth_k;
+        row4[3]  = (float)p->op_type;
+        row5[0]  = p->round_r;
+        row5[1]  = p->twist_k;
+        row5[2]  = p->bend_k;
+        row5[3]  = p->extra;
+        row6[0]  = p->metallic;
+        row6[1]  = p->tex_slot;
+        row6[2]  = p->tex_scale;
+        row6[3]  = p->emissive;
+        row7[0]  = p->rep_x;
+        row7[1]  = p->rep_y;
+        row7[2]  = p->rep_z;
+        row7[3]  = p->rep_radial;
+        row8[0]  = p->rep_cx;
+        row8[1]  = p->rep_cy;
+        row8[2]  = p->rep_cz;
+        row8[3]  = p->dom_flags;
+        row9[0]  = (p->scale_x > 0.001f) ? p->scale_x : 1.0f;
+        row9[1]  = (p->scale_y > 0.001f) ? p->scale_y : 1.0f;
+        row9[2]  = (p->scale_z > 0.001f) ? p->scale_z : 1.0f;
+        row9[3]  = p->p3;
+        row10[0] = p->radial_r;
+        row10[1] = p->custom_id;
+        row10[2] = p->mat_p0;
+        row10[3] = p->mat_p1;
+    }
+    /* Row 11 stores up to SCENE_MAX_POLY_PTS (1024) 2D profile vertices (2 pts per RGBA texel) */
+    int pcnt = s->poly_pt_count;
+    if (pcnt > SCENE_MAX_POLY_PTS) pcnt = SCENE_MAX_POLY_PTS;
+    if (pcnt > 0) {
+        float *row11 = r->prim3d_buf + 11 * stride;
+        for (int k = 0; k < pcnt; k++) {
+            row11[k * 2 + 0] = s->poly_pts[k * 2 + 0];
+            row11[k * 2 + 1] = s->poly_pts[k * 2 + 1];
+        }
     }
     if (n > 0) UpdateTexture(r->prim3d_tex, r->prim3d_buf);
 }
@@ -410,6 +643,7 @@ void renderer_draw_to(LogoRenderer *r, const SceneIR *s, int screen_w, int scree
     /* ---- Pass 1: Render Scene via Hidden 2D/Retro or 3D SDF Shader ---- */
     if (s->mode == RENDER_MODE_3D) {
         upload_prims3d(r, s);
+        update_mat_atlas(r, s);
         float res[2] = {(float)target_w, (float)target_h};
         int shadows = s->light_shadows ? 1 : 0;
         int fog_en  = s->fog_enabled ? 1 : 0;
@@ -428,46 +662,137 @@ void renderer_draw_to(LogoRenderer *r, const SceneIR *s, int screen_w, int scree
                                            (float)rlGetCullDistanceFar());
         Matrix matVP   = MatrixMultiply(matView, matProj);
 
-        SetShaderValue(r->sh_3d, GetShaderLocation(r->sh_3d, "uPrimCount"), &s->prim3d_count, SHADER_UNIFORM_INT);
-        SetShaderValue(r->sh_3d, GetShaderLocation(r->sh_3d, "uResolution"), res, SHADER_UNIFORM_VEC2);
-        SetShaderValue(r->sh_3d, GetShaderLocation(r->sh_3d, "uCamPos"), s->cam_pos, SHADER_UNIFORM_VEC3);
-        SetShaderValue(r->sh_3d, GetShaderLocation(r->sh_3d, "uCamLook"), s->cam_look, SHADER_UNIFORM_VEC3);
-        SetShaderValue(r->sh_3d, GetShaderLocation(r->sh_3d, "uCamFov"), &s->cam_fov, SHADER_UNIFORM_FLOAT);
-        SetShaderValueMatrix(r->sh_3d, GetShaderLocation(r->sh_3d, "uViewProj"), matVP);
-        SetShaderValue(r->sh_3d, GetShaderLocation(r->sh_3d, "uSkyTop"), s->sky_top, SHADER_UNIFORM_VEC3);
-        SetShaderValue(r->sh_3d, GetShaderLocation(r->sh_3d, "uSkyBot"), s->sky_bot, SHADER_UNIFORM_VEC3);
-        SetShaderValue(r->sh_3d, GetShaderLocation(r->sh_3d, "uLightDir"), s->light_dir, SHADER_UNIFORM_VEC3);
-        SetShaderValue(r->sh_3d, GetShaderLocation(r->sh_3d, "uLightColor"), s->light_color, SHADER_UNIFORM_VEC3);
-        SetShaderValue(r->sh_3d, GetShaderLocation(r->sh_3d, "uShadows"), &shadows, SHADER_UNIFORM_INT);
-        SetShaderValue(r->sh_3d, GetShaderLocation(r->sh_3d, "uFogEnabled"), &fog_en, SHADER_UNIFORM_INT);
-        SetShaderValue(r->sh_3d, GetShaderLocation(r->sh_3d, "uFogColor"), s->fog_color, SHADER_UNIFORM_VEC3);
-        SetShaderValue(r->sh_3d, GetShaderLocation(r->sh_3d, "uFogNear"), &s->fog_near, SHADER_UNIFORM_FLOAT);
-        SetShaderValue(r->sh_3d, GetShaderLocation(r->sh_3d, "uFogFar"), &s->fog_far, SHADER_UNIFORM_FLOAT);
+        /* Pass 1A: Shared Directional Shadow Map for baked mesh / .obj / .glb models */
+        int has_shadow_map = (s->light_shadows && s->model_count > 0 &&
+                              IsShaderValid(r->sh_shadow) && r->shadow_rt.id != 0) ? 1 : 0;
+        Matrix matLightVP = MatrixIdentity();
+        if (has_shadow_map) {
+            Vector3 ldir = Vector3Normalize((Vector3){-s->light_dir[0], -s->light_dir[1], -s->light_dir[2]});
+            Vector3 ltarget = {s->cam_look[0], s->cam_look[1], s->cam_look[2]};
+            Vector3 lpos = Vector3Add(ltarget, Vector3Scale(ldir, 28.0f));
+            Vector3 lup = (fabsf(ldir.y) > 0.95f) ? (Vector3){0.0f, 0.0f, 1.0f} : (Vector3){0.0f, 1.0f, 0.0f};
+            Matrix lView = MatrixLookAt(lpos, ltarget, lup);
+            Matrix lProj = MatrixOrtho(-16.0, 16.0, -16.0, 16.0, 1.0, 64.0);
+            matLightVP = MatrixMultiply(lView, lProj);
+
+            Camera3D lcam = {0};
+            lcam.position = lpos;
+            lcam.target   = ltarget;
+            lcam.up       = lup;
+            lcam.fovy     = 32.0f;
+            lcam.projection = CAMERA_ORTHOGRAPHIC;
+
+            SetShaderValueMatrix(r->sh_shadow, GetShaderLocation(r->sh_shadow, "uLightVP"), matLightVP);
+            BeginTextureMode(r->shadow_rt);
+                ClearBackground(WHITE);
+                rlEnableDepthTest();
+                rlEnableDepthMask();
+                rlDisableBackfaceCulling();
+                BeginMode3D(lcam);
+                    for (int i = 0; i < s->model_count; i++) {
+                        const PrimModel *md = &s->models[i];
+                        if (md->wireframe) continue;
+                        Model *m = get_cached_model(r, s, md->path);
+                        if (!m) continue;
+                        Vector3 up  = {md->ux, md->uy, md->uz};
+                        Vector3 fwd = {md->fx, md->fy, md->fz};
+                        Vector3 rgt = Vector3Normalize(Vector3CrossProduct(up, fwd));
+                        Matrix rot = {
+                            rgt.x, up.x, fwd.x, 0.0f,
+                            rgt.y, up.y, fwd.y, 0.0f,
+                            rgt.z, up.z, fwd.z, 0.0f,
+                            0.0f,  0.0f, 0.0f,  1.0f
+                        };
+                        m->transform = rot;
+                        for (int mm = 0; mm < m->materialCount; mm++) m->materials[mm].shader = r->sh_shadow;
+                        DrawModel(*m, (Vector3){md->px, md->py, md->pz}, md->scale, WHITE);
+                        for (int mm = 0; mm < m->materialCount; mm++) m->materials[mm].shader = r->sh_model;
+                    }
+                    rlDrawRenderBatchActive();
+                EndMode3D();
+                rlEnableBackfaceCulling();
+                rlDisableDepthTest();
+            EndTextureMode();
+        }
+
+        Shader sh3d = ensure_3d_shader(r, s);
+        float time_f = (float)time_sec;
+        SetShaderValue(sh3d, GetShaderLocation(sh3d, "uPrimCount"), &s->prim3d_count, SHADER_UNIFORM_INT);
+        SetShaderValue(sh3d, GetShaderLocation(sh3d, "uResolution"), res, SHADER_UNIFORM_VEC2);
+        SetShaderValue(sh3d, GetShaderLocation(sh3d, "uTime"), &time_f, SHADER_UNIFORM_FLOAT);
+        SetShaderValue(sh3d, GetShaderLocation(sh3d, "uCamPos"), s->cam_pos, SHADER_UNIFORM_VEC3);
+        SetShaderValue(sh3d, GetShaderLocation(sh3d, "uCamLook"), s->cam_look, SHADER_UNIFORM_VEC3);
+        SetShaderValue(sh3d, GetShaderLocation(sh3d, "uCamFov"), &s->cam_fov, SHADER_UNIFORM_FLOAT);
+        SetShaderValueMatrix(sh3d, GetShaderLocation(sh3d, "uViewProj"), matVP);
+        SetShaderValueMatrix(sh3d, GetShaderLocation(sh3d, "uLightVP"), matLightVP);
+        SetShaderValue(sh3d, GetShaderLocation(sh3d, "uHasShadowMap"), &has_shadow_map, SHADER_UNIFORM_INT);
+        SetShaderValue(sh3d, GetShaderLocation(sh3d, "uSkyTop"), s->sky_top, SHADER_UNIFORM_VEC3);
+        SetShaderValue(sh3d, GetShaderLocation(sh3d, "uSkyBot"), s->sky_bot, SHADER_UNIFORM_VEC3);
+        SetShaderValue(sh3d, GetShaderLocation(sh3d, "uLightDir"), s->light_dir, SHADER_UNIFORM_VEC3);
+        SetShaderValue(sh3d, GetShaderLocation(sh3d, "uLightColor"), s->light_color, SHADER_UNIFORM_VEC3);
+        SetShaderValue(sh3d, GetShaderLocation(sh3d, "uShadows"), &shadows, SHADER_UNIFORM_INT);
+        SetShaderValue(sh3d, GetShaderLocation(sh3d, "uFogEnabled"), &fog_en, SHADER_UNIFORM_INT);
+        SetShaderValue(sh3d, GetShaderLocation(sh3d, "uFogColor"), s->fog_color, SHADER_UNIFORM_VEC3);
+        SetShaderValue(sh3d, GetShaderLocation(sh3d, "uFogNear"), &s->fog_near, SHADER_UNIFORM_FLOAT);
+        SetShaderValue(sh3d, GetShaderLocation(sh3d, "uFogFar"), &s->fog_far, SHADER_UNIFORM_FLOAT);
 
         BeginTextureMode(r->scene_rt);
             ClearBackground(BLACK);
             rlEnableDepthTest();
             rlEnableDepthMask();
-            BeginShaderMode(r->sh_3d);
-                SetShaderValueTexture(r->sh_3d, GetShaderLocation(r->sh_3d, "uPrims"), r->prim3d_tex);
+            BeginShaderMode(sh3d);
+                int slot_prims  = 1;
+                int slot_atlas  = 2;
+                int slot_shadow = 3;
+                rlActiveTextureSlot(slot_prims);
+                rlEnableTexture(r->prim3d_tex.id);
+                SetShaderValue(sh3d, GetShaderLocation(sh3d, "uPrims"), &slot_prims, SHADER_UNIFORM_INT);
+                rlActiveTextureSlot(slot_atlas);
+                rlEnableTexture(r->mat_atlas.id);
+                SetShaderValue(sh3d, GetShaderLocation(sh3d, "uMatAtlas"), &slot_atlas, SHADER_UNIFORM_INT);
+                rlActiveTextureSlot(slot_shadow);
+                rlEnableTexture(has_shadow_map ? r->shadow_rt.texture.id : r->white_tex.id);
+                SetShaderValue(sh3d, GetShaderLocation(sh3d, "uShadowMap"), &slot_shadow, SHADER_UNIFORM_INT);
+                rlActiveTextureSlot(0);
                 DrawTexturePro(r->white_tex,
                                (Rectangle){0, 0, 1, 1},
                                (Rectangle){0, 0, (float)target_w, (float)target_h},
                                (Vector2){0, 0}, 0.0f, WHITE);
                 rlDrawRenderBatchActive();
+                rlActiveTextureSlot(slot_shadow);
+                rlDisableTexture();
+                rlActiveTextureSlot(slot_atlas);
+                rlDisableTexture();
+                rlActiveTextureSlot(slot_prims);
+                rlDisableTexture();
+                rlActiveTextureSlot(0);
             EndShaderMode();
 
-            /* Depth-composited raylib 3D pass: .obj/.glb models + 2.5D billboard sprites! */
+            /* Depth-composited raylib 3D pass: .obj/.glb/baked models + 2.5D billboard sprites! */
             if (s->model_count > 0 || s->sprite_count > 0) {
+                int slot_msh = 4;
                 SetShaderValue(r->sh_model, GetShaderLocation(r->sh_model, "uLightDir"), s->light_dir, SHADER_UNIFORM_VEC3);
                 SetShaderValue(r->sh_model, GetShaderLocation(r->sh_model, "uLightColor"), s->light_color, SHADER_UNIFORM_VEC3);
                 SetShaderValue(r->sh_model, GetShaderLocation(r->sh_model, "uSkyTop"), s->sky_top, SHADER_UNIFORM_VEC3);
                 SetShaderValue(r->sh_model, GetShaderLocation(r->sh_model, "uSkyBot"), s->sky_bot, SHADER_UNIFORM_VEC3);
+                SetShaderValue(r->sh_model, GetShaderLocation(r->sh_model, "uCamPos"), s->cam_pos, SHADER_UNIFORM_VEC3);
+                SetShaderValueMatrix(r->sh_model, GetShaderLocation(r->sh_model, "uLightVP"), matLightVP);
+                SetShaderValue(r->sh_model, GetShaderLocation(r->sh_model, "uHasShadowMap"), &has_shadow_map, SHADER_UNIFORM_INT);
+                SetShaderValue(r->sh_model, GetShaderLocation(r->sh_model, "uShadows"), &shadows, SHADER_UNIFORM_INT);
+                SetShaderValue(r->sh_model, GetShaderLocation(r->sh_model, "uFogEnabled"), &fog_en, SHADER_UNIFORM_INT);
+                SetShaderValue(r->sh_model, GetShaderLocation(r->sh_model, "uFogColor"), s->fog_color, SHADER_UNIFORM_VEC3);
+                SetShaderValue(r->sh_model, GetShaderLocation(r->sh_model, "uFogNear"), &s->fog_near, SHADER_UNIFORM_FLOAT);
+                SetShaderValue(r->sh_model, GetShaderLocation(r->sh_model, "uFogFar"), &s->fog_far, SHADER_UNIFORM_FLOAT);
+                SetShaderValue(r->sh_model, GetShaderLocation(r->sh_model, "uShadowMap"), &slot_msh, SHADER_UNIFORM_INT);
+
+                rlActiveTextureSlot(slot_msh);
+                rlEnableTexture(has_shadow_map ? r->shadow_rt.texture.id : r->white_tex.id);
+                rlActiveTextureSlot(0);
 
                 BeginMode3D(cam);
                     for (int i = 0; i < s->model_count; i++) {
                         const PrimModel *md = &s->models[i];
-                        Model *m = get_cached_model(r, md->path);
+                        Model *m = get_cached_model(r, s, md->path);
                         if (!m) continue;
                         Vector3 up  = {md->ux, md->uy, md->uz};
                         Vector3 fwd = {md->fx, md->fy, md->fz};
@@ -489,6 +814,10 @@ void renderer_draw_to(LogoRenderer *r, const SceneIR *s, int screen_w, int scree
                         if (md->wireframe) DrawModelWires(*m, pos, md->scale, tint);
                         else               DrawModel(*m, pos, md->scale, tint);
                     }
+                    rlDrawRenderBatchActive();
+                    rlActiveTextureSlot(slot_msh);
+                    rlDisableTexture();
+                    rlActiveTextureSlot(0);
 
                     if (s->sprite_count > 0) {
                         rlDisableBackfaceCulling();

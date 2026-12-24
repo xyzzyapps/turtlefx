@@ -1,4 +1,5 @@
 #include "logo_lang.h"
+#include "sdf_cpu.h"
 
 #include <ctype.h>
 #include <math.h>
@@ -75,8 +76,25 @@ static void turtle_reset(TurtleState *t) {
 
     t->mat_type = MAT3D_MATTE;
     t->mat_param = 0.0f;
+    t->metallic = 0.0f;
+    t->tex_slot = -1;
+    t->tex_scale = 1.0f;
+    t->emissive = 0.0f;
+    t->mat_custom_id = 0.0f;
+    t->mat_p0 = 0.0f;
+    t->mat_p1 = 0.0f;
     t->smooth_k = 0.0f;
     t->op_type = OP3D_UNION;
+    t->twist_k = 0.0f;
+    t->bend_k = 0.0f;
+    t->rep_x = 0.0f; t->rep_y = 0.0f; t->rep_z = 0.0f;
+    t->rep_cx = 0.0f; t->rep_cy = 0.0f; t->rep_cz = 0.0f;
+    t->rep_radial = 0.0f;
+    t->radial_r = 0.0f;
+    t->dom_mirror = 0;
+    t->scale_x = 1.0f; t->scale_y = 1.0f; t->scale_z = 1.0f;
+    t->anchor = ANCHOR_CENTER;
+    t->tag = 1;
 }
 
 static void vec3_norm(float *x, float *y, float *z) {
@@ -185,6 +203,99 @@ static PaletteKind parse_palette_sym(const char *name) {
     return PALETTE_NONE;
 }
 
+static int parse_anchor_sym(const char *name, int fallback) {
+    if (!name || !name[0]) return fallback;
+    if (seq(name, "bottom") || seq(name, "ground") || seq(name, "base")) return ANCHOR_BOTTOM;
+    if (seq(name, "top")) return ANCHOR_TOP;
+    if (seq(name, "center") || seq(name, "middle")) return ANCHOR_CENTER;
+    return fallback;
+}
+
+static void apply_anchor_offset(Prim3D *p, int anchor, float half_h) {
+    if (anchor == ANCHOR_BOTTOM) {
+        p->px += p->ux * half_h;
+        p->py += p->uy * half_h;
+        p->pz += p->uz * half_h;
+    } else if (anchor == ANCHOR_TOP) {
+        p->px -= p->ux * half_h;
+        p->py -= p->uy * half_h;
+        p->pz -= p->uz * half_h;
+    }
+}
+
+static void profile_push_pt(LogoVM *vm, float x, float y) {
+    if (vm->prof_count > 0) {
+        float dx = x - vm->prof_x[vm->prof_count - 1];
+        float dy = y - vm->prof_y[vm->prof_count - 1];
+        if (dx * dx + dy * dy < 1e-8f) return;
+    }
+    if (vm->prof_count < LOGO_MAX_PROFILE_PTS) {
+        vm->prof_x[vm->prof_count] = x;
+        vm->prof_y[vm->prof_count] = y;
+        vm->prof_count++;
+    }
+}
+
+static int register_mat_texture(LogoVM *vm, const char *txt) {
+    if (!txt || !txt[0]) return -1;
+    bool is_inline = (strchr(txt, '\n') != NULL);
+    for (int i = 0; i < vm->scene.mat_texture_count; i++) {
+        const MatTextureDesc *d = &vm->scene.mat_textures[i];
+        if (is_inline) {
+            if (d->inline_art && (d->inline_art == txt || strcmp(d->inline_art, txt) == 0)) return i;
+        } else {
+            if (!d->inline_art && strcmp(d->path, txt) == 0) return i;
+        }
+    }
+    if (vm->scene.mat_texture_count >= SCENE_MAX_MAT_TEXTURES) return -1;
+    int slot = vm->scene.mat_texture_count++;
+    MatTextureDesc *d = &vm->scene.mat_textures[slot];
+    memset(d, 0, sizeof(*d));
+    if (is_inline) {
+        d->inline_art = txt;
+    } else {
+        snprintf(d->path, sizeof(d->path), "%s", txt);
+    }
+    return slot;
+}
+
+static uint64_t fnv1a_bytes(const void *data, size_t len, uint64_t seed) {
+    uint64_t h = seed;
+    const unsigned char *p = (const unsigned char *)data;
+    for (size_t i = 0; i < len; i++) {
+        h ^= (uint64_t)p[i];
+        h *= 1099511628211ULL;
+    }
+    return h;
+}
+
+static BakedMeshAsset *find_baked_mesh(LogoVM *vm, const char *name) {
+    if (!name || !name[0]) return NULL;
+    for (int i = 0; i < vm->baked_meshes.count; i++) {
+        if (strcmp(vm->baked_meshes.items[i].name, name) == 0) {
+            return &vm->baked_meshes.items[i];
+        }
+    }
+    return NULL;
+}
+
+static void free_baked_mesh_asset(BakedMeshAsset *a) {
+    free(a->positions); a->positions = NULL;
+    free(a->normals);   a->normals = NULL;
+    free(a->colors);    a->colors = NULL;
+    free(a->indices);   a->indices = NULL;
+    a->vert_count = 0;
+    a->tri_count = 0;
+}
+
+void logo_vm_free(LogoVM *vm) {
+    if (!vm) return;
+    for (int i = 0; i < vm->baked_meshes.count; i++) {
+        free_baked_mesh_asset(&vm->baked_meshes.items[i]);
+    }
+    vm->baked_meshes.count = 0;
+}
+
 /* ============================================================================
  *  Variables & Actor Helpers
  * ============================================================================ */
@@ -284,15 +395,142 @@ static void stamp_current_actor(const LogoVM *vm, int *out_id, char out_name[24]
 
 static void emit_prim2d(LogoVM *vm, Prim2D p) {
     if (vm->scene.prim2d_count < SCENE_MAX_2D_PRIMS) {
+        if (p.op_type == 0) {
+            p.op_type  = vm->turtle.op_type;
+            p.smooth_k = vm->turtle.smooth_k;
+        }
         p.draw_seq = vm->scene.total_draw_ops++;
         stamp_current_actor(vm, &p.actor_id, p.actor_name);
         vm->scene.prims2d[vm->scene.prim2d_count++] = p;
     }
 }
 
+static void emit_prim2d_ctrl(LogoVM *vm, Prim2D p, int seq_id) {
+    if (vm->scene.prim2d_count < SCENE_MAX_2D_PRIMS) {
+        p.draw_seq = seq_id;
+        stamp_current_actor(vm, &p.actor_id, p.actor_name);
+        vm->scene.prims2d[vm->scene.prim2d_count++] = p;
+    }
+}
+
+static void fill_prim3d_from_turtle(const LogoVM *vm, Prim3D *p) {
+    p->px = vm->turtle.x;  p->py = vm->turtle.y;  p->pz = vm->turtle.z;
+    p->fx = vm->turtle.fx; p->fy = vm->turtle.fy; p->fz = vm->turtle.fz;
+    p->ux = vm->turtle.ux; p->uy = vm->turtle.uy; p->uz = vm->turtle.uz;
+    p->r = vm->turtle.color[0];
+    p->g = vm->turtle.color[1];
+    p->b = vm->turtle.color[2];
+    p->mat_type  = vm->turtle.mat_type;
+    p->mat_param = vm->turtle.mat_param;
+    p->metallic  = vm->turtle.metallic;
+    p->tex_slot  = (float)vm->turtle.tex_slot;
+    p->tex_scale = vm->turtle.tex_scale;
+    p->emissive  = vm->turtle.emissive;
+    p->mat_p0    = vm->turtle.mat_p0;
+    p->mat_p1    = vm->turtle.mat_p1;
+    p->smooth_k  = vm->turtle.smooth_k;
+    p->op_type   = vm->turtle.op_type;
+    p->twist_k   = vm->turtle.twist_k;
+    p->bend_k    = vm->turtle.bend_k;
+    p->rep_x     = vm->turtle.rep_x;
+    p->rep_y     = vm->turtle.rep_y;
+    p->rep_z     = vm->turtle.rep_z;
+    p->rep_cx    = vm->turtle.rep_cx;
+    p->rep_cy    = vm->turtle.rep_cy;
+    p->rep_cz    = vm->turtle.rep_cz;
+    p->rep_radial= vm->turtle.rep_radial;
+    p->radial_r  = vm->turtle.radial_r;
+    p->dom_flags = (float)vm->turtle.dom_mirror;
+    p->scale_x   = vm->turtle.scale_x;
+    p->scale_y   = vm->turtle.scale_y;
+    p->scale_z   = vm->turtle.scale_z;
+    p->tag       = vm->turtle.tag;
+}
+
+static void record_debug_probe(LogoVM *vm, int kind,
+                               float ox, float oy, float oz,
+                               float hx, float hy, float hz,
+                               float nx, float ny, float nz,
+                               bool hit, int tag) {
+    if (vm->scene.debug_probe_count >= SCENE_MAX_DEBUG_PROBES) return;
+    DebugProbeEvent *ev = &vm->scene.debug_probes[vm->scene.debug_probe_count++];
+    ev->kind = kind;
+    ev->ox = ox; ev->oy = oy; ev->oz = oz;
+    ev->hx = hx; ev->hy = hy; ev->hz = hz;
+    ev->nx = nx; ev->ny = ny; ev->nz = nz;
+    ev->hit = hit;
+    ev->tag = tag;
+}
+
+/* Arc-length resample a closed 2D polygon to exactly out_n vertices */
+static void resample_poly_2d(const float *ix, const float *iy, int in_n,
+                             float *ox, float *oy, int out_n) {
+    if (in_n <= 0 || out_n <= 0) return;
+    if (in_n == out_n) {
+        memcpy(ox, ix, (size_t)in_n * sizeof(float));
+        memcpy(oy, iy, (size_t)in_n * sizeof(float));
+        return;
+    }
+    float cum[LOGO_MAX_PROFILE_PTS + 1];
+    cum[0] = 0.0f;
+    for (int i = 0; i < in_n; i++) {
+        int j = (i + 1) % in_n;
+        float dx = ix[j] - ix[i], dy = iy[j] - iy[i];
+        cum[i + 1] = cum[i] + sqrtf(dx * dx + dy * dy);
+    }
+    float total = cum[in_n];
+    if (total < 1e-6f) {
+        for (int k = 0; k < out_n; k++) { ox[k] = ix[0]; oy[k] = iy[0]; }
+        return;
+    }
+    for (int k = 0; k < out_n; k++) {
+        float target = ((float)k / (float)out_n) * total;
+        int seg = 0;
+        while (seg + 1 < in_n && cum[seg + 1] < target) seg++;
+        float seg_len = cum[seg + 1] - cum[seg];
+        float t = (seg_len > 1e-6f) ? ((target - cum[seg]) / seg_len) : 0.0f;
+        int next = (seg + 1) % in_n;
+        ox[k] = ix[seg] + (ix[next] - ix[seg]) * t;
+        oy[k] = iy[seg] + (iy[next] - iy[seg]) * t;
+    }
+}
+
+/* Cyclically shift ring B to minimize total squared distance to ring A (twist-free loft) */
+static void align_ring_2d(const float *ax, const float *ay, float *bx, float *by, int n) {
+    if (n <= 1) return;
+    int best_shift = 0;
+    float best_cost = 1e30f;
+    for (int sh = 0; sh < n; sh++) {
+        float cost = 0.0f;
+        for (int i = 0; i < n; i++) {
+            int j = (i + sh) % n;
+            float dx = ax[i] - bx[j], dy = ay[i] - by[j];
+            cost += dx * dx + dy * dy;
+        }
+        if (cost < best_cost) { best_cost = cost; best_shift = sh; }
+    }
+    if (best_shift > 0) {
+        float tx[LOGO_MAX_PROFILE_PTS], ty[LOGO_MAX_PROFILE_PTS];
+        for (int i = 0; i < n; i++) {
+            int j = (i + best_shift) % n;
+            tx[i] = bx[j]; ty[i] = by[j];
+        }
+        memcpy(bx, tx, (size_t)n * sizeof(float));
+        memcpy(by, ty, (size_t)n * sizeof(float));
+    }
+}
+
 static void emit_prim3d(LogoVM *vm, Prim3D p) {
     if (vm->scene.prim3d_count < SCENE_MAX_3D_PRIMS) {
         p.draw_seq = vm->scene.total_draw_ops++;
+        stamp_current_actor(vm, &p.actor_id, p.actor_name);
+        vm->scene.prims3d[vm->scene.prim3d_count++] = p;
+    }
+}
+
+static void emit_prim3d_ctrl(LogoVM *vm, Prim3D p, int seq_id) {
+    if (vm->scene.prim3d_count < SCENE_MAX_3D_PRIMS) {
+        p.draw_seq = seq_id;
         stamp_current_actor(vm, &p.actor_id, p.actor_name);
         vm->scene.prims3d[vm->scene.prim3d_count++] = p;
     }
@@ -683,6 +921,161 @@ static LogoVal eval_expr(LogoVM *vm, Expr *e) {
                 if (seq(fn, "actor_y")) return make_num((double)vm->actors[idx].turtle.y);
                 return make_num((double)vm->actors[idx].turtle.z);
             }
+            if (seq(fn, "scene_dist")) {
+                float px, py, pz;
+                int mask = (int)val_as_num(eval_arg_named(vm, args, ac, "mask", -1, make_num(-1)));
+                LogoVal a0 = eval_arg_named(vm, args, ac, "pos", 0, make_num(0));
+                if (a0.type == VAL_VEC3 && a0.list_len >= 3) {
+                    px = a0.vec[0]; py = a0.vec[1]; pz = a0.vec[2];
+                    if (!has_arg(args, ac, "mask", -1) && has_arg(args, ac, "", 1)) {
+                        mask = (int)val_as_num(eval_arg_named(vm, args, ac, "mask", 1, make_num(-1)));
+                    }
+                } else {
+                    px = (float)val_as_num(eval_arg_named(vm, args, ac, "x", 0, make_num(vm->turtle.x)));
+                    py = (float)val_as_num(eval_arg_named(vm, args, ac, "y", 1, make_num(vm->turtle.y)));
+                    pz = (float)val_as_num(eval_arg_named(vm, args, ac, "z", 2, make_num(vm->turtle.z)));
+                }
+                return make_num((double)sdf_scene_dist_masked(&vm->scene, px, py, pz, mask));
+            }
+            if (seq(fn, "scene_normal")) {
+                float px, py, pz;
+                int mask = (int)val_as_num(eval_arg_named(vm, args, ac, "mask", -1, make_num(-1)));
+                LogoVal a0 = eval_arg_named(vm, args, ac, "pos", 0, make_num(0));
+                if (a0.type == VAL_VEC3 && a0.list_len >= 3) {
+                    px = a0.vec[0]; py = a0.vec[1]; pz = a0.vec[2];
+                } else {
+                    px = (float)val_as_num(eval_arg_named(vm, args, ac, "x", 0, make_num(vm->turtle.x)));
+                    py = (float)val_as_num(eval_arg_named(vm, args, ac, "y", 1, make_num(vm->turtle.y)));
+                    pz = (float)val_as_num(eval_arg_named(vm, args, ac, "z", 2, make_num(vm->turtle.z)));
+                }
+                float nx = 0.0f, ny = 1.0f, nz = 0.0f;
+                sdf_scene_normal_masked(&vm->scene, px, py, pz, mask, &nx, &ny, &nz);
+                LogoVal v = {0};
+                v.type = VAL_VEC3;
+                v.list_len = 3;
+                v.vec[0] = nx; v.vec[1] = ny; v.vec[2] = nz;
+                return v;
+            }
+            if (seq(fn, "scene_hit")) {
+                float px, py, pz;
+                int mask = (int)val_as_num(eval_arg_named(vm, args, ac, "mask", -1, make_num(-1)));
+                LogoVal a0 = eval_arg_named(vm, args, ac, "pos", 0, make_num(0));
+                if (a0.type == VAL_VEC3 && a0.list_len >= 3) {
+                    px = a0.vec[0]; py = a0.vec[1]; pz = a0.vec[2];
+                } else {
+                    px = (float)val_as_num(eval_arg_named(vm, args, ac, "x", 0, make_num(vm->turtle.x)));
+                    py = (float)val_as_num(eval_arg_named(vm, args, ac, "y", 1, make_num(vm->turtle.y)));
+                    pz = (float)val_as_num(eval_arg_named(vm, args, ac, "z", 2, make_num(vm->turtle.z)));
+                }
+                SdfQueryResult q = sdf_scene_query(&vm->scene, px, py, pz, mask);
+                record_debug_probe(vm, 1, px, py, pz, px, py, pz, q.nx, q.ny, q.nz, q.dist < 0.5f, q.tag);
+                LogoVal v = {0};
+                v.type = VAL_VEC3;
+                v.list_len = 6;
+                v.vec[0] = q.dist;
+                v.vec[1] = q.nx; v.vec[2] = q.ny; v.vec[3] = q.nz;
+                v.vec[4] = (float)q.tag;
+                v.vec[5] = (float)q.actor_id;
+                return v;
+            }
+            if (seq(fn, "raycast") || seq(fn, "raycast_hit")) {
+                float ox = vm->turtle.x, oy = vm->turtle.y, oz = vm->turtle.z;
+                float dx = vm->turtle.fx, dy = vm->turtle.fy, dz = vm->turtle.fz;
+                float max_d = 45.0f;
+                int mask = (int)val_as_num(eval_arg_named(vm, args, ac, "mask", -1, make_num(-1)));
+                LogoVal o0 = eval_arg_named(vm, args, ac, "origin", 0, make_num(0));
+                if (o0.type == VAL_VEC3 && o0.list_len >= 3) {
+                    ox = o0.vec[0]; oy = o0.vec[1]; oz = o0.vec[2];
+                    LogoVal d0 = eval_arg_named(vm, args, ac, "dir", 1, make_num(0));
+                    if (d0.type == VAL_VEC3 && d0.list_len >= 3) {
+                        dx = d0.vec[0]; dy = d0.vec[1]; dz = d0.vec[2];
+                    }
+                    max_d = (float)val_as_num(eval_arg_named(vm, args, ac, "max_dist", 2, make_num(45.0)));
+                } else if (ac >= 6) {
+                    ox = (float)val_as_num(eval_arg_named(vm, args, ac, "ox", 0, make_num(0)));
+                    oy = (float)val_as_num(eval_arg_named(vm, args, ac, "oy", 1, make_num(0)));
+                    oz = (float)val_as_num(eval_arg_named(vm, args, ac, "oz", 2, make_num(0)));
+                    dx = (float)val_as_num(eval_arg_named(vm, args, ac, "dx", 3, make_num(0)));
+                    dy = (float)val_as_num(eval_arg_named(vm, args, ac, "dy", 4, make_num(0)));
+                    dz = (float)val_as_num(eval_arg_named(vm, args, ac, "dz", 5, make_num(1)));
+                    max_d = (float)val_as_num(eval_arg_named(vm, args, ac, "max_dist", 6, make_num(45.0)));
+                }
+                float hit_t = -1.0f;
+                float hit_p[3] = {0, 0, 0}, hit_n[3] = {0, 1, 0};
+                int hit_tag = 0, hit_actor = 0;
+                bool hit = sdf_scene_raycast_masked(&vm->scene, ox, oy, oz, dx, dy, dz, max_d, mask,
+                                                    &hit_t, hit_p, hit_n, &hit_tag, &hit_actor);
+                float dl = sqrtf(dx * dx + dy * dy + dz * dz);
+                float end_x = hit ? hit_p[0] : (ox + (dl > 1e-6f ? dx / dl : 0.0f) * fminf(max_d, 6.0f));
+                float end_y = hit ? hit_p[1] : (oy + (dl > 1e-6f ? dy / dl : 0.0f) * fminf(max_d, 6.0f));
+                float end_z = hit ? hit_p[2] : (oz + (dl > 1e-6f ? dz / dl : 0.0f) * fminf(max_d, 6.0f));
+                record_debug_probe(vm, 0, ox, oy, oz, end_x, end_y, end_z,
+                                   hit_n[0], hit_n[1], hit_n[2], hit, hit_tag);
+                if (seq(fn, "raycast")) {
+                    return make_num(hit ? (double)hit_t : -1.0);
+                }
+                LogoVal v = {0};
+                v.type = VAL_VEC3;
+                v.list_len = 9;
+                v.vec[0] = hit ? hit_p[0] : 0.0f;
+                v.vec[1] = hit ? hit_p[1] : 0.0f;
+                v.vec[2] = hit ? hit_p[2] : 0.0f;
+                v.vec[3] = hit ? hit_t    : -1.0f;
+                v.vec[4] = hit ? hit_n[0] : 0.0f;
+                v.vec[5] = hit ? hit_n[1] : 1.0f;
+                v.vec[6] = hit ? hit_n[2] : 0.0f;
+                v.vec[7] = hit ? (float)hit_tag   : 0.0f;
+                v.vec[8] = hit ? (float)hit_actor : 0.0f;
+                return v;
+            }
+            if (seq(fn, "mesh_raycast")) {
+                LogoVal a0 = eval_arg_named(vm, args, ac, "name", 0, eval_arg_named(vm, args, ac, "origin", 0, make_num(0)));
+                bool named_mode = (a0.type == VAL_STR || a0.type == VAL_SYM);
+                float ox = vm->turtle.x, oy = vm->turtle.y, oz = vm->turtle.z;
+                float dx = vm->turtle.fx, dy = vm->turtle.fy, dz = vm->turtle.fz;
+                float max_d = 45.0f;
+                float hit_t = -1.0f, hit_p[3] = {0, 0, 0}, hit_n[3] = {0, 1, 0};
+                int midx = -1, mact = 0;
+                bool hit = false;
+                if (named_mode) {
+                    LogoVal ov = eval_arg_named(vm, args, ac, "origin", 1, make_num(0));
+                    LogoVal dv = eval_arg_named(vm, args, ac, "dir", 2, make_num(0));
+                    if (ov.type == VAL_VEC3 && ov.list_len >= 3) { ox = ov.vec[0]; oy = ov.vec[1]; oz = ov.vec[2]; }
+                    if (dv.type == VAL_VEC3 && dv.list_len >= 3) { dx = dv.vec[0]; dy = dv.vec[1]; dz = dv.vec[2]; }
+                    max_d = (float)val_as_num(eval_arg_named(vm, args, ac, "max_dist", 3, make_num(45.0)));
+                    LogoVal pv = eval_arg_named(vm, args, ac, "pos", -1, make_num(0));
+                    const float *opt_p = (pv.type == VAL_VEC3 && pv.list_len >= 3) ? pv.vec : NULL;
+                    float sc = (float)val_as_num(eval_arg_named(vm, args, ac, "scale", -1, make_num(1.0)));
+                    hit = sdf_mesh_raycast_named(&vm->scene, a0.str, ox, oy, oz, dx, dy, dz,
+                                                 max_d, opt_p, sc, &hit_t, hit_p, hit_n);
+                } else {
+                    if (a0.type == VAL_VEC3 && a0.list_len >= 3) { ox = a0.vec[0]; oy = a0.vec[1]; oz = a0.vec[2]; }
+                    LogoVal dv = eval_arg_named(vm, args, ac, "dir", 1, make_num(0));
+                    if (dv.type == VAL_VEC3 && dv.list_len >= 3) { dx = dv.vec[0]; dy = dv.vec[1]; dz = dv.vec[2]; }
+                    max_d = (float)val_as_num(eval_arg_named(vm, args, ac, "max_dist", 2, make_num(45.0)));
+                    hit = sdf_mesh_raycast_scene(&vm->scene, ox, oy, oz, dx, dy, dz,
+                                                 max_d, &hit_t, hit_p, hit_n, &midx, &mact);
+                }
+                float dl = sqrtf(dx * dx + dy * dy + dz * dz);
+                float end_x = hit ? hit_p[0] : (ox + (dl > 1e-6f ? dx / dl : 0.0f) * fminf(max_d, 6.0f));
+                float end_y = hit ? hit_p[1] : (oy + (dl > 1e-6f ? dy / dl : 0.0f) * fminf(max_d, 6.0f));
+                float end_z = hit ? hit_p[2] : (oz + (dl > 1e-6f ? dz / dl : 0.0f) * fminf(max_d, 6.0f));
+                record_debug_probe(vm, 2, ox, oy, oz, end_x, end_y, end_z,
+                                   hit_n[0], hit_n[1], hit_n[2], hit, hit ? (midx + 1) : 0);
+                LogoVal v = {0};
+                v.type = VAL_VEC3;
+                v.list_len = 9;
+                v.vec[0] = hit ? hit_p[0] : 0.0f;
+                v.vec[1] = hit ? hit_p[1] : 0.0f;
+                v.vec[2] = hit ? hit_p[2] : 0.0f;
+                v.vec[3] = hit ? hit_t    : -1.0f;
+                v.vec[4] = hit ? hit_n[0] : 0.0f;
+                v.vec[5] = hit ? hit_n[1] : 1.0f;
+                v.vec[6] = hit ? hit_n[2] : 0.0f;
+                v.vec[7] = hit ? (float)midx : -1.0f;
+                v.vec[8] = hit ? (float)mact : 0.0f;
+                return v;
+            }
             return make_num(0);
         }
     }
@@ -715,6 +1108,17 @@ static void pop_turtle(LogoVM *vm) {
 }
 
 static void turtle_forward(LogoVM *vm, float dist) {
+    if (vm->recording_profile) {
+        if (vm->prof_count == 0) {
+            profile_push_pt(vm, vm->prof_tx, vm->prof_ty);
+        }
+        float rad = vm->prof_heading * DEG2RAD_F;
+        vm->prof_tx += sinf(rad) * dist;
+        vm->prof_ty += cosf(rad) * dist;
+        profile_push_pt(vm, vm->prof_tx, vm->prof_ty);
+        return;
+    }
+
     if (vm->scene.mode == RENDER_MODE_3D) {
         vm->turtle.x += vm->turtle.fx * dist;
         vm->turtle.y += vm->turtle.fy * dist;
@@ -857,6 +1261,20 @@ static void exec_cmd(LogoVM *vm, Stmt *s) {
         return;
     }
 
+    if (seq(cmd, "sdf_shader")) {
+        LogoVal src = eval_arg_named(vm, a, ac, "code", 0, make_sym(""));
+        const char *txt = src.long_str ? src.long_str : src.str;
+        vm->scene.sdf_shader_code = (txt && txt[0]) ? txt : NULL;
+        return;
+    }
+
+    if (seq(cmd, "material_shader")) {
+        LogoVal src = eval_arg_named(vm, a, ac, "code", 0, make_sym(""));
+        const char *txt = src.long_str ? src.long_str : src.str;
+        vm->scene.mat_shader_code = (txt && txt[0]) ? txt : NULL;
+        return;
+    }
+
     if (seq(cmd, "play")) {
         LogoVal path = eval_arg_named(vm, a, ac, "path", 0, make_sym(""));
         float vol   = (float)val_as_num(eval_arg_named(vm, a, ac, "volume", 1, make_num(1.0)));
@@ -933,6 +1351,10 @@ static void exec_cmd(LogoVM *vm, Stmt *s) {
     }
     if (seq(cmd, "rt") || seq(cmd, "right") || seq(cmd, "yaw")) {
         float deg = (float)val_as_num(eval_arg_named(vm, a, ac, "deg", 0, make_num(0)));
+        if (vm->recording_profile) {
+            vm->prof_heading += deg;
+            return;
+        }
         vm->turtle.heading += deg;
         if (vm->scene.mode == RENDER_MODE_3D) {
             float rad = -deg * DEG2RAD_F;
@@ -944,6 +1366,10 @@ static void exec_cmd(LogoVM *vm, Stmt *s) {
     }
     if (seq(cmd, "lt") || seq(cmd, "left")) {
         float deg = (float)val_as_num(eval_arg_named(vm, a, ac, "deg", 0, make_num(0)));
+        if (vm->recording_profile) {
+            vm->prof_heading -= deg;
+            return;
+        }
         vm->turtle.heading -= deg;
         if (vm->scene.mode == RENDER_MODE_3D) {
             float rad = deg * DEG2RAD_F;
@@ -951,6 +1377,111 @@ static void exec_cmd(LogoVM *vm, Stmt *s) {
                              vm->turtle.ux, vm->turtle.uy, vm->turtle.uz, rad);
             turtle_reortho(&vm->turtle);
         }
+        return;
+    }
+    if (seq(cmd, "pt") || seq(cmd, "point")) {
+        float px = (float)val_as_num(eval_arg_named(vm, a, ac, "x", 0, make_num(0)));
+        float py = (float)val_as_num(eval_arg_named(vm, a, ac, "y", 1, make_num(0)));
+        if (vm->recording_profile) {
+            vm->prof_tx = px;
+            vm->prof_ty = py;
+            profile_push_pt(vm, px, py);
+        } else if (vm->recording_fill) {
+            vm->turtle.x = px;
+            vm->turtle.y = py;
+            if (vm->fill_count < LOGO_MAX_FILL_PTS) {
+                vm->fill_x[vm->fill_count] = px;
+                vm->fill_y[vm->fill_count] = py;
+                vm->fill_count++;
+            }
+        }
+        return;
+    }
+    if (seq(cmd, "anchor")) {
+        LogoVal v = eval_arg_named(vm, a, ac, "mode", 0, make_sym("center"));
+        vm->turtle.anchor = parse_anchor_sym(v.str, ANCHOR_CENTER);
+        return;
+    }
+    if (seq(cmd, "export_mesh")) {
+        LogoVal a0 = eval_arg_named(vm, a, ac, "name", 0, eval_arg_named(vm, a, ac, "path", 0, make_sym("")));
+        LogoVal a1 = eval_arg_named(vm, a, ac, "path", 1, make_sym(""));
+        BakedMeshAsset *baked = a0.str[0] ? find_baked_mesh(vm, a0.str) : NULL;
+        if (baked && a1.str[0]) {
+            SdfMesh m = {
+                .positions = baked->positions,
+                .normals = baked->normals,
+                .colors = baked->colors,
+                .indices = baked->indices,
+                .vert_count = baked->vert_count,
+                .tri_count = baked->tri_count
+            };
+            sdf_export_mesh_data(&m, a1.str);
+            return;
+        }
+        int res = (int)val_as_num(eval_arg_named(vm, a, ac, "res", 1, make_num(48)));
+        LogoVal vmin = eval_arg_named(vm, a, ac, "min", 2, make_num(0));
+        LogoVal vmax = eval_arg_named(vm, a, ac, "max", 3, make_num(0));
+        const float *pmin = (vmin.type == VAL_VEC3 && vmin.list_len >= 3) ? vmin.vec : NULL;
+        const float *pmax = (vmax.type == VAL_VEC3 && vmax.list_len >= 3) ? vmax.vec : NULL;
+        if (a0.str[0]) {
+            sdf_export_mesh(&vm->scene, a0.str, res, pmin, pmax, NULL, NULL);
+        }
+        return;
+    }
+    if (seq(cmd, "align_up")) {
+        float nx, ny, nz;
+        LogoVal v0 = eval_arg_named(vm, a, ac, "normal", 0, make_num(0));
+        if (v0.type == VAL_VEC3 && v0.list_len >= 3) {
+            nx = v0.vec[0]; ny = v0.vec[1]; nz = v0.vec[2];
+        } else {
+            nx = (float)val_as_num(eval_arg_named(vm, a, ac, "x", 0, make_num(0)));
+            ny = (float)val_as_num(eval_arg_named(vm, a, ac, "y", 1, make_num(1)));
+            nz = (float)val_as_num(eval_arg_named(vm, a, ac, "z", 2, make_num(0)));
+        }
+        float len = sqrtf(nx * nx + ny * ny + nz * nz);
+        if (len > 1e-6f) {
+            nx /= len; ny /= len; nz /= len;
+            float dot = vm->turtle.fx * nx + vm->turtle.fy * ny + vm->turtle.fz * nz;
+            float fx = vm->turtle.fx - dot * nx;
+            float fy = vm->turtle.fy - dot * ny;
+            float fz = vm->turtle.fz - dot * nz;
+            if (fx * fx + fy * fy + fz * fz < 1e-5f) {
+                /* Pick stable fallback forward perpendicular to target up */
+                if (fabsf(ny) < 0.9f) { fx = 0.0f; fy = 1.0f; fz = 0.0f; }
+                else                  { fx = 0.0f; fy = 0.0f; fz = 1.0f; }
+                dot = fx * nx + fy * ny + fz * nz;
+                fx -= dot * nx; fy -= dot * ny; fz -= dot * nz;
+            }
+            vm->turtle.ux = nx; vm->turtle.uy = ny; vm->turtle.uz = nz;
+            vm->turtle.fx = fx; vm->turtle.fy = fy; vm->turtle.fz = fz;
+            turtle_reortho(&vm->turtle);
+        }
+        return;
+    }
+    if (seq(cmd, "orient")) {
+        LogoVal fv = eval_arg_named(vm, a, ac, "fwd", 0, (LogoVal){.type=VAL_VEC3, .list_len=3, .vec={0,0,1,0}});
+        LogoVal uv = eval_arg_named(vm, a, ac, "up",  1, (LogoVal){.type=VAL_VEC3, .list_len=3, .vec={0,1,0,0}});
+        if (fv.type == VAL_VEC3 && fv.list_len >= 3) {
+            float fl = sqrtf(fv.vec[0]*fv.vec[0] + fv.vec[1]*fv.vec[1] + fv.vec[2]*fv.vec[2]);
+            if (fl > 1e-6f) {
+                vm->turtle.fx = fv.vec[0] / fl;
+                vm->turtle.fy = fv.vec[1] / fl;
+                vm->turtle.fz = fv.vec[2] / fl;
+            }
+        }
+        if (uv.type == VAL_VEC3 && uv.list_len >= 3) {
+            float ul = sqrtf(uv.vec[0]*uv.vec[0] + uv.vec[1]*uv.vec[1] + uv.vec[2]*uv.vec[2]);
+            if (ul > 1e-6f) {
+                vm->turtle.ux = uv.vec[0] / ul;
+                vm->turtle.uy = uv.vec[1] / ul;
+                vm->turtle.uz = uv.vec[2] / ul;
+            }
+        }
+        if (fabsf(vm->turtle.fx * vm->turtle.ux + vm->turtle.fy * vm->turtle.uy + vm->turtle.fz * vm->turtle.uz) > 0.99f) {
+            if (fabsf(vm->turtle.fy) < 0.9f) { vm->turtle.ux = 0; vm->turtle.uy = 1; vm->turtle.uz = 0; }
+            else                              { vm->turtle.ux = 0; vm->turtle.uy = 0; vm->turtle.uz = 1; }
+        }
+        turtle_reortho(&vm->turtle);
         return;
     }
     if (seq(cmd, "pitch") || seq(cmd, "up")) {
@@ -1039,23 +1570,65 @@ static void exec_cmd(LogoVM *vm, Stmt *s) {
             const char *mn = a[0].value->as.call.name;
             CallArg *ma = a[0].value->as.call.args;
             int mac = a[0].value->as.call.arg_count;
-            LogoVal col = eval_arg_named(vm, ma, mac, "color", 0, make_color(1, 1, 1, 1));
-            memcpy(vm->turtle.color, col.vec, 4 * sizeof(float));
-            if (seq(mn, "emissive")) {
-                vm->turtle.mat_type = MAT3D_EMISSIVE;
-                vm->turtle.mat_param = (float)val_as_num(eval_arg_named(vm, ma, mac, "strength", 1, make_num(2.0)));
-            } else if (seq(mn, "glossy")) {
-                vm->turtle.mat_type = MAT3D_GLOSSY;
-                vm->turtle.mat_param = (float)val_as_num(eval_arg_named(vm, ma, mac, "rough", 1, make_num(0.25)));
-            } else if (seq(mn, "stone")) {
-                vm->turtle.mat_type = MAT3D_STONE;
+            vm->turtle.metallic = 0.0f;
+            vm->turtle.tex_slot = -1;
+            vm->turtle.tex_scale = 1.0f;
+            vm->turtle.emissive = 0.0f;
+            vm->turtle.mat_p0 = 0.0f;
+            vm->turtle.mat_p1 = 0.0f;
+
+            if (seq(mn, "surface")) {
+                LogoVal col = eval_arg_named(vm, ma, mac, "color", 0, make_color(1, 1, 1, 1));
+                memcpy(vm->turtle.color, col.vec, 4 * sizeof(float));
+                vm->turtle.mat_type  = MAT3D_SURFACE;
                 vm->turtle.mat_param = (float)val_as_num(eval_arg_named(vm, ma, mac, "rough", 1, make_num(0.5)));
-            } else if (seq(mn, "tiles")) {
-                vm->turtle.mat_type = MAT3D_TILES;
-                vm->turtle.mat_param = (float)val_as_num(eval_arg_named(vm, ma, mac, "size", 1, make_num(1.6)));
+                vm->turtle.metallic  = (float)val_as_num(eval_arg_named(vm, ma, mac, "metallic", 2, make_num(0.0)));
+                vm->turtle.emissive  = (float)val_as_num(eval_arg_named(vm, ma, mac, "emissive", 3, make_num(0.0)));
+                LogoVal tex = eval_arg_named(vm, ma, mac, "texture", -1, make_sym(""));
+                const char *txt = tex.long_str ? tex.long_str : tex.str;
+                if (txt[0]) vm->turtle.tex_slot = register_mat_texture(vm, txt);
+                vm->turtle.tex_scale = (float)val_as_num(eval_arg_named(vm, ma, mac, "scale", -1, make_num(1.0)));
+            } else if (seq(mn, "texture")) {
+                LogoVal tex = eval_arg_named(vm, ma, mac, "src", 0,
+                                  eval_arg_named(vm, ma, mac, "path", 0, make_sym("")));
+                const char *txt = tex.long_str ? tex.long_str : tex.str;
+                vm->turtle.tex_slot = register_mat_texture(vm, txt);
+                vm->turtle.tex_scale = (float)val_as_num(eval_arg_named(vm, ma, mac, "scale", 1, make_num(1.0)));
+                LogoVal tint = eval_arg_named(vm, ma, mac, "tint", 2,
+                                   eval_arg_named(vm, ma, mac, "color", 2, make_color(1, 1, 1, 1)));
+                memcpy(vm->turtle.color, tint.vec, 4 * sizeof(float));
+                vm->turtle.mat_type  = MAT3D_SURFACE;
+                vm->turtle.mat_param = (float)val_as_num(eval_arg_named(vm, ma, mac, "rough", -1, make_num(0.55)));
+                vm->turtle.metallic  = (float)val_as_num(eval_arg_named(vm, ma, mac, "metallic", -1, make_num(0.0)));
+                vm->turtle.emissive  = (float)val_as_num(eval_arg_named(vm, ma, mac, "emissive", -1, make_num(0.0)));
+            } else if (seq(mn, "custom")) {
+                vm->turtle.mat_type  = MAT3D_CUSTOM;
+                vm->turtle.mat_param = (float)val_as_num(eval_arg_named(vm, ma, mac, "id", 0, make_num(0.0)));
+                LogoVal col = eval_arg_named(vm, ma, mac, "color", 1, make_color(1, 1, 1, 1));
+                memcpy(vm->turtle.color, col.vec, 4 * sizeof(float));
+                vm->turtle.mat_p0   = (float)val_as_num(eval_arg_named(vm, ma, mac, "p0", 2, make_num(0.0)));
+                vm->turtle.mat_p1   = (float)val_as_num(eval_arg_named(vm, ma, mac, "p1", 3, make_num(0.0)));
+                vm->turtle.metallic = (float)val_as_num(eval_arg_named(vm, ma, mac, "p2", 4, make_num(0.0)));
+                vm->turtle.emissive = (float)val_as_num(eval_arg_named(vm, ma, mac, "p3", 5, make_num(0.0)));
             } else {
-                vm->turtle.mat_type = MAT3D_MATTE;
-                vm->turtle.mat_param = 0.0f;
+                LogoVal col = eval_arg_named(vm, ma, mac, "color", 0, make_color(1, 1, 1, 1));
+                memcpy(vm->turtle.color, col.vec, 4 * sizeof(float));
+                if (seq(mn, "emissive")) {
+                    vm->turtle.mat_type = MAT3D_EMISSIVE;
+                    vm->turtle.mat_param = (float)val_as_num(eval_arg_named(vm, ma, mac, "strength", 1, make_num(2.0)));
+                } else if (seq(mn, "glossy")) {
+                    vm->turtle.mat_type = MAT3D_GLOSSY;
+                    vm->turtle.mat_param = (float)val_as_num(eval_arg_named(vm, ma, mac, "rough", 1, make_num(0.25)));
+                } else if (seq(mn, "stone")) {
+                    vm->turtle.mat_type = MAT3D_STONE;
+                    vm->turtle.mat_param = (float)val_as_num(eval_arg_named(vm, ma, mac, "rough", 1, make_num(0.5)));
+                } else if (seq(mn, "tiles")) {
+                    vm->turtle.mat_type = MAT3D_TILES;
+                    vm->turtle.mat_param = (float)val_as_num(eval_arg_named(vm, ma, mac, "size", 1, make_num(1.6)));
+                } else {
+                    vm->turtle.mat_type = MAT3D_MATTE;
+                    vm->turtle.mat_param = 0.0f;
+                }
             }
         }
         return;
@@ -1161,44 +1734,152 @@ static void exec_cmd(LogoVM *vm, Stmt *s) {
 
     /* ---- 3D SDF Primitives ---- */
     if (seq(cmd, "sphere") || seq(cmd, "capsule") || seq(cmd, "box") ||
-        seq(cmd, "cylinder") || seq(cmd, "cone") || seq(cmd, "torus")) {
+        seq(cmd, "cylinder") || seq(cmd, "cone") || seq(cmd, "torus") ||
+        seq(cmd, "pipe") || seq(cmd, "wedge") || seq(cmd, "prism") ||
+        seq(cmd, "round_cone") || seq(cmd, "plane") || seq(cmd, "custom_sdf")) {
         Prim3D p = {0};
-        p.px = vm->turtle.x;  p.py = vm->turtle.y;  p.pz = vm->turtle.z;
-        p.fx = vm->turtle.fx; p.fy = vm->turtle.fy; p.fz = vm->turtle.fz;
-        p.ux = vm->turtle.ux; p.uy = vm->turtle.uy; p.uz = vm->turtle.uz;
-        p.r = vm->turtle.color[0];
-        p.g = vm->turtle.color[1];
-        p.b = vm->turtle.color[2];
-        p.mat_type  = vm->turtle.mat_type;
-        p.mat_param = vm->turtle.mat_param;
-        p.smooth_k  = vm->turtle.smooth_k;
-        p.op_type   = vm->turtle.op_type;
+        fill_prim3d_from_turtle(vm, &p);
+
+        float round_r = (float)val_as_num(eval_arg_named(vm, a, ac, "round", -1,
+                            eval_arg_named(vm, a, ac, "bevel", -1, make_num(0.0))));
+        if (round_r < 0.0f) round_r = 0.0f;
+        LogoVal anc_v = eval_arg_named(vm, a, ac, "anchor", -1, make_sym(""));
+        int anchor = parse_anchor_sym(anc_v.str, vm->turtle.anchor);
+        float anchor_hh = 0.0f;
 
         if (seq(cmd, "sphere")) {
             p.type = PRIM3D_SPHERE;
             p.p0 = (float)val_as_num(eval_arg_named(vm, a, ac, "radius", 0, make_num(1.0)));
+            anchor_hh = p.p0;
         } else if (seq(cmd, "capsule")) {
             p.type = PRIM3D_CAPSULE;
             p.p0 = (float)val_as_num(eval_arg_named(vm, a, ac, "length", 0, make_num(1.0)));
             p.p1 = (float)val_as_num(eval_arg_named(vm, a, ac, "radius", 1, make_num(0.25)));
         } else if (seq(cmd, "box")) {
             p.type = PRIM3D_BOX;
-            p.p0 = (float)val_as_num(eval_arg_named(vm, a, ac, "w", 0, make_num(1.0))) * 0.5f;
-            p.p1 = (float)val_as_num(eval_arg_named(vm, a, ac, "h", 1, make_num(1.0))) * 0.5f;
-            p.p2 = (float)val_as_num(eval_arg_named(vm, a, ac, "d", 2, make_num(1.0))) * 0.5f;
+            float hx = (float)val_as_num(eval_arg_named(vm, a, ac, "w", 0, make_num(1.0))) * 0.5f;
+            float hy = (float)val_as_num(eval_arg_named(vm, a, ac, "h", 1, make_num(1.0))) * 0.5f;
+            float hz = (float)val_as_num(eval_arg_named(vm, a, ac, "d", 2, make_num(1.0))) * 0.5f;
+            anchor_hh = hy;
+            float max_r = fminf(hx, fminf(hy, hz)) * 0.95f;
+            float rr = fminf(round_r, fmaxf(max_r, 0.0f));
+            p.p0 = fmaxf(hx - rr, 0.002f);
+            p.p1 = fmaxf(hy - rr, 0.002f);
+            p.p2 = fmaxf(hz - rr, 0.002f);
+            p.round_r = rr;
         } else if (seq(cmd, "cylinder")) {
             p.type = PRIM3D_CYLINDER;
-            p.p0 = (float)val_as_num(eval_arg_named(vm, a, ac, "radius", 0, make_num(1.0)));
-            p.p1 = (float)val_as_num(eval_arg_named(vm, a, ac, "height", 1, make_num(1.0))) * 0.5f;
+            float rad = (float)val_as_num(eval_arg_named(vm, a, ac, "radius", 0, make_num(1.0)));
+            float hh  = (float)val_as_num(eval_arg_named(vm, a, ac, "height", 1, make_num(1.0))) * 0.5f;
+            anchor_hh = hh;
+            float rr = fminf(round_r, fmaxf(fminf(rad, hh) * 0.95f, 0.0f));
+            p.p0 = fmaxf(rad - rr, 0.002f);
+            p.p1 = fmaxf(hh - rr, 0.002f);
+            p.round_r = rr;
         } else if (seq(cmd, "cone")) {
             p.type = PRIM3D_CONE;
-            p.p0 = (float)val_as_num(eval_arg_named(vm, a, ac, "radius", 0, make_num(1.0)));
-            p.p1 = (float)val_as_num(eval_arg_named(vm, a, ac, "height", 1, make_num(2.0)));
+            int pos_cnt = 0;
+            for (int i = 0; i < ac; i++) if (!a[i].name[0]) pos_cnt++;
+            bool is_frustum = (pos_cnt >= 3) || has_arg(a, ac, "r1", -1) || has_arg(a, ac, "top", -1);
+            float r0, r1, h;
+            if (is_frustum) {
+                r0 = (float)val_as_num(eval_arg_named(vm, a, ac, "r0", 0,
+                         eval_arg_named(vm, a, ac, "radius", 0, make_num(1.0))));
+                r1 = (float)val_as_num(eval_arg_named(vm, a, ac, "r1", 1,
+                         eval_arg_named(vm, a, ac, "top", 1, make_num(0.0))));
+                h  = (float)val_as_num(eval_arg_named(vm, a, ac, "height", 2,
+                         eval_arg_named(vm, a, ac, "h", 2, make_num(2.0))));
+            } else {
+                r0 = (float)val_as_num(eval_arg_named(vm, a, ac, "radius", 0,
+                         eval_arg_named(vm, a, ac, "r0", 0, make_num(1.0))));
+                h  = (float)val_as_num(eval_arg_named(vm, a, ac, "height", 1,
+                         eval_arg_named(vm, a, ac, "h", 1, make_num(2.0))));
+                r1 = 0.0f;
+            }
+            p.p0 = fmaxf(r0, 0.001f);
+            p.p1 = fmaxf(h, 0.002f);
+            p.p2 = fmaxf(r1, 0.0f);
+            p.round_r = round_r;
+            anchor_hh = p.p1 * 0.5f + round_r;
         } else if (seq(cmd, "torus")) {
             p.type = PRIM3D_TORUS;
             p.p0 = (float)val_as_num(eval_arg_named(vm, a, ac, "major", 0, make_num(1.0)));
             p.p1 = (float)val_as_num(eval_arg_named(vm, a, ac, "minor", 1, make_num(0.25)));
+            anchor_hh = p.p1;
+        } else if (seq(cmd, "pipe")) {
+            p.type = PRIM3D_PIPE;
+            float r_out = (float)val_as_num(eval_arg_named(vm, a, ac, "outer", 0,
+                              eval_arg_named(vm, a, ac, "r_out", 0, make_num(1.0))));
+            float r_in  = (float)val_as_num(eval_arg_named(vm, a, ac, "inner", 1,
+                              eval_arg_named(vm, a, ac, "r_in", 1, make_num(0.6))));
+            float hh    = (float)val_as_num(eval_arg_named(vm, a, ac, "height", 2,
+                              eval_arg_named(vm, a, ac, "h", 2, make_num(2.0)))) * 0.5f;
+            if (r_out < 0.02f) r_out = 0.02f;
+            if (r_in < 0.0f) r_in = 0.0f;
+            if (r_in > r_out - 0.01f) r_in = r_out - 0.01f;
+            anchor_hh = hh;
+            float wall_half = (r_out - r_in) * 0.5f;
+            float rr = fminf(round_r, fmaxf(fminf(wall_half, hh) * 0.95f, 0.0f));
+            p.p0 = fmaxf(r_out - rr, 0.005f);
+            p.p1 = fminf(r_in + rr, p.p0 - 0.002f);
+            p.p2 = fmaxf(hh - rr, 0.002f);
+            p.round_r = rr;
+        } else if (seq(cmd, "wedge")) {
+            p.type = PRIM3D_WEDGE;
+            float hx = (float)val_as_num(eval_arg_named(vm, a, ac, "w", 0, make_num(2.0))) * 0.5f;
+            float hy = (float)val_as_num(eval_arg_named(vm, a, ac, "h", 1, make_num(1.0))) * 0.5f;
+            float hz = (float)val_as_num(eval_arg_named(vm, a, ac, "d", 2, make_num(2.0))) * 0.5f;
+            p.p0 = fmaxf(hx, 0.002f);
+            p.p1 = fmaxf(hy, 0.002f);
+            p.p2 = fmaxf(hz, 0.002f);
+            p.round_r = round_r;
+            anchor_hh = p.p1 + round_r;
+        } else if (seq(cmd, "prism")) {
+            p.type = PRIM3D_PRISM;
+            float sides = (float)val_as_num(eval_arg_named(vm, a, ac, "sides", 0, make_num(6.0)));
+            float rad   = (float)val_as_num(eval_arg_named(vm, a, ac, "radius", 1, make_num(1.0)));
+            float hh    = (float)val_as_num(eval_arg_named(vm, a, ac, "height", 2, make_num(2.0))) * 0.5f;
+            if (sides < 3.0f) sides = 3.0f;
+            anchor_hh = hh;
+            float rr = fminf(round_r, fmaxf(fminf(rad * 0.7f, hh) * 0.95f, 0.0f));
+            p.p0 = fmaxf(rad - rr, 0.002f);
+            p.p1 = fmaxf(hh - rr, 0.002f);
+            p.p2 = floorf(sides + 0.5f);
+            p.round_r = rr;
+        } else if (seq(cmd, "round_cone")) {
+            p.type = PRIM3D_ROUND_CONE;
+            p.p0 = fmaxf((float)val_as_num(eval_arg_named(vm, a, ac, "length", 0, make_num(1.5))), 0.002f);
+            p.p1 = fmaxf((float)val_as_num(eval_arg_named(vm, a, ac, "r0", 1, make_num(0.4))), 0.002f);
+            p.p2 = fmaxf((float)val_as_num(eval_arg_named(vm, a, ac, "r1", 2, make_num(0.15))), 0.002f);
+        } else if (seq(cmd, "plane")) {
+            p.type = PRIM3D_PLANE;
+            float nx = 0.0f, ny = 1.0f, nz = 0.0f;
+            float off = (float)val_as_num(eval_arg_named(vm, a, ac, "offset", 1, make_num(0.0)));
+            LogoVal nv = eval_arg_named(vm, a, ac, "normal", 0, make_num(0));
+            if (nv.type == VAL_VEC3 && nv.list_len >= 3) {
+                nx = nv.vec[0]; ny = nv.vec[1]; nz = nv.vec[2];
+            } else if (ac >= 3 && !has_arg(a, ac, "offset", -1)) {
+                nx = (float)val_as_num(eval_arg_named(vm, a, ac, "nx", 0, make_num(0)));
+                ny = (float)val_as_num(eval_arg_named(vm, a, ac, "ny", 1, make_num(1)));
+                nz = (float)val_as_num(eval_arg_named(vm, a, ac, "nz", 2, make_num(0)));
+                off = (float)val_as_num(eval_arg_named(vm, a, ac, "offset", 3, make_num(0.0)));
+            }
+            vec3_norm(&nx, &ny, &nz);
+            p.p0 = nx; p.p1 = ny; p.p2 = nz;
+            p.extra = off;
+            anchor_hh = 0.0f;
+        } else if (seq(cmd, "custom_sdf")) {
+            p.type = PRIM3D_CUSTOM_SDF;
+            p.custom_id = (float)val_as_num(eval_arg_named(vm, a, ac, "id", 0, make_num(1)));
+            p.p0 = (float)val_as_num(eval_arg_named(vm, a, ac, "p0", 1, make_num(1.0)));
+            p.p1 = (float)val_as_num(eval_arg_named(vm, a, ac, "p1", 2, make_num(0.0)));
+            p.p2 = (float)val_as_num(eval_arg_named(vm, a, ac, "p2", 3, make_num(0.0)));
+            p.p3 = (float)val_as_num(eval_arg_named(vm, a, ac, "p3", 4, make_num(0.0)));
+            p.round_r = round_r;
+            anchor_hh = p.p0;
         }
+
+        apply_anchor_offset(&p, anchor, anchor_hh);
         emit_prim3d(vm, p);
         return;
     }
@@ -1317,6 +1998,748 @@ static void exec_block_cmd(LogoVM *vm, Stmt *s) {
         vm->turtle.smooth_k = 0.0f;
         exec_list(vm, &s->as.block_cmd_stmt.body);
         pop_turtle(vm);
+        return;
+    }
+
+    if (seq(cmd, "intersect")) {
+        push_turtle(vm);
+        vm->turtle.op_type = OP3D_INTERSECT;
+        vm->turtle.smooth_k = 0.0f;
+        exec_list(vm, &s->as.block_cmd_stmt.body);
+        pop_turtle(vm);
+        return;
+    }
+
+    if (seq(cmd, "smooth_carve") || seq(cmd, "smooth_cut")) {
+        float k = (float)val_as_num(eval_arg_named(vm, a, ac, "k", 0, make_num(0.3)));
+        push_turtle(vm);
+        vm->turtle.op_type = OP3D_SMOOTH_CARVE;
+        vm->turtle.smooth_k = fmaxf(k, 0.001f);
+        exec_list(vm, &s->as.block_cmd_stmt.body);
+        pop_turtle(vm);
+        return;
+    }
+
+    if (seq(cmd, "smooth_intersect")) {
+        float k = (float)val_as_num(eval_arg_named(vm, a, ac, "k", 0, make_num(0.3)));
+        push_turtle(vm);
+        vm->turtle.op_type = OP3D_SMOOTH_INTERSECT;
+        vm->turtle.smooth_k = fmaxf(k, 0.001f);
+        exec_list(vm, &s->as.block_cmd_stmt.body);
+        pop_turtle(vm);
+        return;
+    }
+
+    if (seq(cmd, "solid")) {
+        int outer_op = vm->turtle.op_type;
+        float outer_k = vm->turtle.smooth_k;
+
+        if (vm->scene.mode != RENDER_MODE_3D) {
+            int push_idx = vm->scene.prim2d_count;
+            Prim2D push_op = {0};
+            push_op.type = outer_op;
+            push_op.smooth_k = outer_k;
+            push_op.op_type = OP3D_GROUP_PUSH;
+            emit_prim2d_ctrl(vm, push_op, vm->scene.total_draw_ops);
+
+            push_turtle(vm);
+            vm->turtle.op_type = OP3D_UNION;
+            vm->turtle.smooth_k = 0.0f;
+            exec_list(vm, &s->as.block_cmd_stmt.body);
+            pop_turtle(vm);
+
+            if (vm->scene.prim2d_count <= push_idx + 1) {
+                vm->scene.prim2d_count = push_idx;
+            } else {
+                Prim2D pop_op = {0};
+                pop_op.type = outer_op;
+                pop_op.smooth_k = outer_k;
+                pop_op.op_type = OP3D_GROUP_POP;
+                emit_prim2d_ctrl(vm, pop_op, vm->scene.total_draw_ops - 1);
+            }
+            return;
+        }
+
+        int push_idx = vm->scene.prim3d_count;
+
+        Prim3D push_op = {0};
+        push_op.type = outer_op;
+        push_op.smooth_k = outer_k;
+        push_op.op_type = OP3D_GROUP_PUSH;
+        emit_prim3d_ctrl(vm, push_op, vm->scene.total_draw_ops);
+
+        push_turtle(vm);
+        vm->turtle.op_type = OP3D_UNION;
+        vm->turtle.smooth_k = 0.0f;
+        exec_list(vm, &s->as.block_cmd_stmt.body);
+        pop_turtle(vm);
+
+        if (vm->scene.prim3d_count <= push_idx + 1) {
+            vm->scene.prim3d_count = push_idx; /* Empty solid block */
+        } else {
+            int pop_idx = vm->scene.prim3d_count;
+            Prim3D pop_op = {0};
+            pop_op.type = outer_op;
+            pop_op.smooth_k = outer_k;
+            pop_op.op_type = OP3D_GROUP_POP;
+            emit_prim3d_ctrl(vm, pop_op, vm->scene.total_draw_ops - 1);
+
+            /* Automatic tight bounding sphere for GPU early-out culling */
+            if (push_idx < vm->scene.prim3d_count && pop_idx < vm->scene.prim3d_count) {
+                float cx = 0, cy = 0, cz = 0, rad = 0;
+                if (sdf_group_bounding_sphere(&vm->scene, push_idx + 1, pop_idx, &cx, &cy, &cz, &rad)) {
+                    vm->scene.prims3d[push_idx].px = cx;
+                    vm->scene.prims3d[push_idx].py = cy;
+                    vm->scene.prims3d[push_idx].pz = cz;
+                    vm->scene.prims3d[push_idx].p0 = rad;
+                    vm->scene.prims3d[push_idx].p1 = (float)pop_idx;
+                }
+            }
+        }
+        return;
+    }
+
+    if (seq(cmd, "shell")) {
+        float thickness = (float)val_as_num(eval_arg_named(vm, a, ac, "t", 0,
+                              eval_arg_named(vm, a, ac, "thickness", 0, make_num(0.15))));
+        if (thickness < 0.005f) thickness = 0.005f;
+
+        int outer_op = vm->turtle.op_type;
+        float outer_k = vm->turtle.smooth_k;
+
+        if (vm->scene.mode != RENDER_MODE_3D) {
+            int push_idx = vm->scene.prim2d_count;
+            Prim2D push_op = {0};
+            push_op.type = outer_op;
+            push_op.smooth_k = outer_k;
+            push_op.op_type = OP3D_GROUP_PUSH;
+            emit_prim2d_ctrl(vm, push_op, vm->scene.total_draw_ops);
+
+            push_turtle(vm);
+            vm->turtle.op_type = OP3D_UNION;
+            vm->turtle.smooth_k = 0.0f;
+            exec_list(vm, &s->as.block_cmd_stmt.body);
+            pop_turtle(vm);
+
+            if (vm->scene.prim2d_count <= push_idx + 1) {
+                vm->scene.prim2d_count = push_idx;
+            } else {
+                Prim2D sh_op = {0};
+                sh_op.op_type = OP3D_SHELL;
+                sh_op.radius = thickness;
+                emit_prim2d_ctrl(vm, sh_op, vm->scene.total_draw_ops - 1);
+
+                Prim2D pop_op = {0};
+                pop_op.type = outer_op;
+                pop_op.smooth_k = outer_k;
+                pop_op.op_type = OP3D_GROUP_POP;
+                emit_prim2d_ctrl(vm, pop_op, vm->scene.total_draw_ops - 1);
+            }
+            return;
+        }
+
+        int push_idx = vm->scene.prim3d_count;
+
+        Prim3D push_op = {0};
+        push_op.type = outer_op;
+        push_op.smooth_k = outer_k;
+        push_op.op_type = OP3D_GROUP_PUSH;
+        emit_prim3d_ctrl(vm, push_op, vm->scene.total_draw_ops);
+
+        push_turtle(vm);
+        vm->turtle.op_type = OP3D_UNION;
+        vm->turtle.smooth_k = 0.0f;
+        exec_list(vm, &s->as.block_cmd_stmt.body);
+        pop_turtle(vm);
+
+        if (vm->scene.prim3d_count <= push_idx + 1) {
+            vm->scene.prim3d_count = push_idx;
+        } else {
+            Prim3D sh_op = {0};
+            sh_op.op_type = OP3D_SHELL;
+            sh_op.p0 = thickness;
+            emit_prim3d_ctrl(vm, sh_op, vm->scene.total_draw_ops - 1);
+
+            int pop_idx = vm->scene.prim3d_count;
+            Prim3D pop_op = {0};
+            pop_op.type = outer_op;
+            pop_op.smooth_k = outer_k;
+            pop_op.op_type = OP3D_GROUP_POP;
+            emit_prim3d_ctrl(vm, pop_op, vm->scene.total_draw_ops - 1);
+
+            if (push_idx < vm->scene.prim3d_count && pop_idx < vm->scene.prim3d_count) {
+                float cx = 0, cy = 0, cz = 0, rad = 0;
+                if (sdf_group_bounding_sphere(&vm->scene, push_idx + 1, pop_idx - 1, &cx, &cy, &cz, &rad)) {
+                    vm->scene.prims3d[push_idx].px = cx;
+                    vm->scene.prims3d[push_idx].py = cy;
+                    vm->scene.prims3d[push_idx].pz = cz;
+                    vm->scene.prims3d[push_idx].p0 = rad;
+                    vm->scene.prims3d[push_idx].p1 = (float)pop_idx;
+                }
+            }
+        }
+        return;
+    }
+
+    if (seq(cmd, "tag")) {
+        int bits = (int)val_as_num(eval_arg_named(vm, a, ac, "bits", 0, make_num(1)));
+        push_turtle(vm);
+        vm->turtle.tag = bits;
+        exec_list(vm, &s->as.block_cmd_stmt.body);
+        pop_turtle(vm);
+        return;
+    }
+
+    if (seq(cmd, "paint")) {
+        float blend = (float)val_as_num(eval_arg_named(vm, a, ac, "blend", 0, make_num(0.0)));
+        if (blend < 0.0f) blend = 0.0f;
+        push_turtle(vm);
+        vm->turtle.op_type = OP3D_PAINT;
+        vm->turtle.smooth_k = blend;
+        exec_list(vm, &s->as.block_cmd_stmt.body);
+        pop_turtle(vm);
+        return;
+    }
+
+    if (seq(cmd, "mesh")) {
+        LogoVal id_v = eval_arg_named(vm, a, ac, "name", 0, eval_arg_named(vm, a, ac, "id", 0, make_sym("")));
+        int res = (int)val_as_num(eval_arg_named(vm, a, ac, "res", 1, make_num(36)));
+        if (!id_v.str[0]) return;
+        if (res < 8) res = 8;
+        if (res > 96) res = 96;
+
+        /* Evaluate block into an isolated local SceneIR at origin */
+        SceneIR *saved_scene = (SceneIR *)malloc(sizeof(SceneIR));
+        if (!saved_scene) return;
+        *saved_scene = vm->scene;
+
+        vm->scene.mode = RENDER_MODE_3D;
+        vm->scene.prim3d_count = 0;
+        vm->scene.poly_pt_count = 0;
+        vm->scene.prim2d_count = 0;
+        vm->scene.sprite_count = 0;
+        vm->scene.model_count = 0;
+        vm->scene.total_draw_ops = 0;
+
+        push_turtle(vm);
+        turtle_reset(&vm->turtle);
+        exec_list(vm, &s->as.block_cmd_stmt.body);
+        pop_turtle(vm);
+
+        /* Hash emitted prims + poly_pts + res so unchanged meshes bake only once */
+        uint64_t h = 14695981039346656037ULL;
+        h = fnv1a_bytes(&res, sizeof(res), h);
+        h = fnv1a_bytes(&vm->scene.prim3d_count, sizeof(int), h);
+        if (vm->scene.prim3d_count > 0) {
+            h = fnv1a_bytes(vm->scene.prims3d, (size_t)vm->scene.prim3d_count * sizeof(Prim3D), h);
+        }
+        if (vm->scene.poly_pt_count > 0) {
+            h = fnv1a_bytes(vm->scene.poly_pts, (size_t)vm->scene.poly_pt_count * 2 * sizeof(float), h);
+        }
+
+        BakedMeshAsset *slot = find_baked_mesh(vm, id_v.str);
+        if (!slot && vm->baked_meshes.count < LOGO_MAX_BAKED_MESHES) {
+            slot = &vm->baked_meshes.items[vm->baked_meshes.count++];
+            memset(slot, 0, sizeof(*slot));
+            snprintf(slot->name, sizeof(slot->name), "%s", id_v.str);
+        }
+
+        if (slot && vm->scene.prim3d_count > 0 && (slot->content_hash != h || slot->vert_count == 0)) {
+            float bmin[3], bmax[3];
+            sdf_scene_bounds(&vm->scene, bmin, bmax, 0.30f);
+            SdfMesh m = sdf_mesh_extract(&vm->scene, bmin, bmax, res);
+            if (m.vert_count > 0 && m.tri_count > 0) {
+                free_baked_mesh_asset(slot);
+                slot->positions  = m.positions;
+                slot->normals    = m.normals;
+                slot->colors     = m.colors;
+                slot->indices    = m.indices;
+                slot->vert_count = m.vert_count;
+                slot->tri_count  = m.tri_count;
+                slot->content_hash = h;
+                slot->version++;
+            } else {
+                sdf_mesh_free(&m);
+            }
+        }
+
+        *(&vm->scene) = *saved_scene;
+        free(saved_scene);
+        vm->scene.baked_meshes = &vm->baked_meshes;
+        return;
+    }
+
+    if (seq(cmd, "domain")) {
+        push_turtle(vm);
+
+        LogoVal rep_v = eval_arg_named(vm, a, ac, "repeat", -1, make_num(0));
+        if (rep_v.type == VAL_VEC3 && rep_v.list_len >= 1) {
+            vm->turtle.rep_x = fmaxf(rep_v.vec[0], 0.0f);
+            vm->turtle.rep_y = (rep_v.list_len >= 2) ? fmaxf(rep_v.vec[1], 0.0f) : 0.0f;
+            vm->turtle.rep_z = (rep_v.list_len >= 3) ? fmaxf(rep_v.vec[2], 0.0f) : 0.0f;
+        } else if (has_arg(a, ac, "repeat", -1)) {
+            float r = fmaxf((float)val_as_num(rep_v), 0.0f);
+            vm->turtle.rep_x = r; vm->turtle.rep_y = r; vm->turtle.rep_z = r;
+        }
+
+        LogoVal cnt_v = eval_arg_named(vm, a, ac, "count", -1, make_num(0));
+        if (cnt_v.type == VAL_VEC3 && cnt_v.list_len >= 1) {
+            vm->turtle.rep_cx = fmaxf(floorf(cnt_v.vec[0] + 0.5f), 0.0f);
+            vm->turtle.rep_cy = (cnt_v.list_len >= 2) ? fmaxf(floorf(cnt_v.vec[1] + 0.5f), 0.0f) : 0.0f;
+            vm->turtle.rep_cz = (cnt_v.list_len >= 3) ? fmaxf(floorf(cnt_v.vec[2] + 0.5f), 0.0f) : 0.0f;
+        } else if (has_arg(a, ac, "count", -1)) {
+            float c = fmaxf(floorf((float)val_as_num(cnt_v) + 0.5f), 0.0f);
+            vm->turtle.rep_cx = c; vm->turtle.rep_cy = c; vm->turtle.rep_cz = c;
+        }
+
+        if (has_arg(a, ac, "radial", -1)) {
+            float rn = (float)val_as_num(eval_arg_named(vm, a, ac, "radial", -1, make_num(0)));
+            vm->turtle.rep_radial = (rn >= 2.0f) ? floorf(rn + 0.5f) : 0.0f;
+        }
+        if (has_arg(a, ac, "radius", -1)) {
+            vm->turtle.radial_r = (float)val_as_num(eval_arg_named(vm, a, ac, "radius", -1, make_num(0)));
+        }
+
+        if (has_arg(a, ac, "mirror", -1)) {
+            LogoVal mv = eval_arg_named(vm, a, ac, "mirror", -1, make_sym(""));
+            if (mv.type == VAL_VEC3 && mv.list_len >= 3) {
+                if (fabsf(mv.vec[0]) > 0.5f) vm->turtle.dom_mirror |= 1;
+                if (fabsf(mv.vec[1]) > 0.5f) vm->turtle.dom_mirror |= 2;
+                if (fabsf(mv.vec[2]) > 0.5f) vm->turtle.dom_mirror |= 4;
+            } else if (mv.str[0]) {
+                if (strchr(mv.str, 'x') || strchr(mv.str, 'X')) vm->turtle.dom_mirror |= 1;
+                if (strchr(mv.str, 'y') || strchr(mv.str, 'Y')) vm->turtle.dom_mirror |= 2;
+                if (strchr(mv.str, 'z') || strchr(mv.str, 'Z')) vm->turtle.dom_mirror |= 4;
+            }
+        }
+
+        if (has_arg(a, ac, "scale", -1)) {
+            LogoVal sv = eval_arg_named(vm, a, ac, "scale", -1, make_num(1.0));
+            if (sv.type == VAL_VEC3 && sv.list_len >= 3) {
+                vm->turtle.scale_x *= fmaxf(sv.vec[0], 0.01f);
+                vm->turtle.scale_y *= fmaxf(sv.vec[1], 0.01f);
+                vm->turtle.scale_z *= fmaxf(sv.vec[2], 0.01f);
+            } else {
+                float sc = fmaxf((float)val_as_num(sv), 0.01f);
+                vm->turtle.scale_x *= sc; vm->turtle.scale_y *= sc; vm->turtle.scale_z *= sc;
+            }
+        }
+
+        if (has_arg(a, ac, "twist", -1)) {
+            vm->turtle.twist_k += (float)val_as_num(eval_arg_named(vm, a, ac, "twist", -1, make_num(0)));
+        }
+        if (has_arg(a, ac, "bend", -1)) {
+            vm->turtle.bend_k += (float)val_as_num(eval_arg_named(vm, a, ac, "bend", -1, make_num(0)));
+        }
+
+        exec_list(vm, &s->as.block_cmd_stmt.body);
+        pop_turtle(vm);
+        return;
+    }
+
+    if (seq(cmd, "section")) {
+        if (!vm->recording_loft || vm->loft_count >= LOGO_MAX_LOFT_SECTIONS) return;
+
+        bool prev_rec = vm->recording_profile;
+        int prev_cnt  = vm->prof_count;
+        float prev_tx = vm->prof_tx, prev_ty = vm->prof_ty, prev_hdg = vm->prof_heading;
+
+        vm->recording_profile = true;
+        vm->prof_count = 0;
+        vm->prof_tx = 0.0f;
+        vm->prof_ty = 0.0f;
+        vm->prof_heading = 0.0f;
+        exec_list(vm, &s->as.block_cmd_stmt.body);
+        vm->recording_profile = prev_rec;
+
+        int n = vm->prof_count;
+        if (n >= 3) {
+            float dx = vm->prof_x[n - 1] - vm->prof_x[0];
+            float dy = vm->prof_y[n - 1] - vm->prof_y[0];
+            if (dx * dx + dy * dy < 1e-6f) n--;
+        }
+        if (n >= 3) {
+            int idx = vm->loft_count++;
+            vm->loft_pos[idx][0] = vm->turtle.x;
+            vm->loft_pos[idx][1] = vm->turtle.y;
+            vm->loft_pos[idx][2] = vm->turtle.z;
+            vm->loft_fwd[idx][0] = vm->turtle.fx;
+            vm->loft_fwd[idx][1] = vm->turtle.fy;
+            vm->loft_fwd[idx][2] = vm->turtle.fz;
+            vm->loft_up[idx][0]  = vm->turtle.ux;
+            vm->loft_up[idx][1]  = vm->turtle.uy;
+            vm->loft_up[idx][2]  = vm->turtle.uz;
+            memcpy(vm->loft_pts_x[idx], vm->prof_x, (size_t)n * sizeof(float));
+            memcpy(vm->loft_pts_y[idx], vm->prof_y, (size_t)n * sizeof(float));
+            vm->loft_pt_counts[idx] = n;
+        }
+
+        vm->prof_count = prev_cnt;
+        vm->prof_tx = prev_tx;
+        vm->prof_ty = prev_ty;
+        vm->prof_heading = prev_hdg;
+        return;
+    }
+
+    if (seq(cmd, "loft")) {
+        float round_r = (float)val_as_num(eval_arg_named(vm, a, ac, "round", -1,
+                            eval_arg_named(vm, a, ac, "bevel", -1, make_num(0.0))));
+        if (round_r < 0.0f) round_r = 0.0f;
+
+        bool prev_loft = vm->recording_loft;
+        int prev_cnt   = vm->loft_count;
+        vm->recording_loft = true;
+        vm->loft_count = 0;
+
+        push_turtle(vm);
+        exec_list(vm, &s->as.block_cmd_stmt.body);
+        pop_turtle(vm);
+
+        vm->recording_loft = prev_loft;
+
+        for (int k = 0; k + 1 < vm->loft_count; k++) {
+            float dx = vm->loft_pos[k + 1][0] - vm->loft_pos[k][0];
+            float dy = vm->loft_pos[k + 1][1] - vm->loft_pos[k][1];
+            float dz = vm->loft_pos[k + 1][2] - vm->loft_pos[k][2];
+            float seg_len = sqrtf(dx * dx + dy * dy + dz * dz);
+            if (seg_len < 1e-4f) continue;
+
+            float fx = dx / seg_len, fy = dy / seg_len, fz = dz / seg_len;
+            /* Orthogonalize up0 against segment forward */
+            float ux = vm->loft_up[k][0], uy = vm->loft_up[k][1], uz = vm->loft_up[k][2];
+            float du = ux * fx + uy * fy + uz * fz;
+            ux -= du * fx; uy -= du * fy; uz -= du * fz;
+            if (ux * ux + uy * uy + uz * uz < 1e-5f) {
+                if (fabsf(fy) < 0.9f) { ux = 0.0f; uy = 1.0f; uz = 0.0f; }
+                else                  { ux = 1.0f; uy = 0.0f; uz = 0.0f; }
+                du = ux * fx + uy * fy + uz * fz;
+                ux -= du * fx; uy -= du * fy; uz -= du * fz;
+            }
+            vec3_norm(&ux, &uy, &uz);
+            float rx, ry, rz;
+            vec3_cross(ux, uy, uz, fx, fy, fz, &rx, &ry, &rz);
+            vec3_norm(&rx, &ry, &rz);
+
+            /* Relative roll between section k and section k+1 around fwd */
+            float u1x = vm->loft_up[k + 1][0], u1y = vm->loft_up[k + 1][1], u1z = vm->loft_up[k + 1][2];
+            float du1 = u1x * fx + u1y * fy + u1z * fz;
+            u1x -= du1 * fx; u1y -= du1 * fy; u1z -= du1 * fz;
+            float roll_ang = 0.0f;
+            if (u1x * u1x + u1y * u1y + u1z * u1z > 1e-5f) {
+                vec3_norm(&u1x, &u1y, &u1z);
+                float ca = u1x * ux + u1y * uy + u1z * uz;
+                float sa = u1x * rx + u1y * ry + u1z * rz;
+                roll_ang = atan2f(sa, ca);
+            }
+
+            int nA = vm->loft_pt_counts[k];
+            int nB = vm->loft_pt_counts[k + 1];
+            int M = (nA == nB && nA <= 24) ? nA : ((nA > 12 || nB > 12) ? 24 : 12);
+            if (vm->scene.poly_pt_count + 2 * M > SCENE_MAX_POLY_PTS) break;
+
+            float ax[LOGO_MAX_PROFILE_PTS], ay[LOGO_MAX_PROFILE_PTS];
+            float bx[LOGO_MAX_PROFILE_PTS], by[LOGO_MAX_PROFILE_PTS];
+            resample_poly_2d(vm->loft_pts_x[k], vm->loft_pts_y[k], nA, ax, ay, M);
+            resample_poly_2d(vm->loft_pts_x[k + 1], vm->loft_pts_y[k + 1], nB, bx, by, M);
+            align_ring_2d(ax, ay, bx, by, M);
+
+            /* Apply relative roll_ang onto ring B directly so shader stays exact & fast! */
+            if (fabsf(roll_ang) > 1e-4f) {
+                float cr = cosf(roll_ang), sr = sinf(roll_ang);
+                for (int i = 0; i < M; i++) {
+                    float tx = bx[i] * cr - by[i] * sr;
+                    float ty = bx[i] * sr + by[i] * cr;
+                    bx[i] = tx; by[i] = ty;
+                }
+            }
+
+            int startA = vm->scene.poly_pt_count;
+            for (int i = 0; i < M; i++) {
+                vm->scene.poly_pts[(startA + i) * 2 + 0] = ax[i];
+                vm->scene.poly_pts[(startA + i) * 2 + 1] = ay[i];
+            }
+            vm->scene.poly_pt_count += M;
+            int startB = vm->scene.poly_pt_count;
+            for (int i = 0; i < M; i++) {
+                vm->scene.poly_pts[(startB + i) * 2 + 0] = bx[i];
+                vm->scene.poly_pts[(startB + i) * 2 + 1] = by[i];
+            }
+            vm->scene.poly_pt_count += M;
+
+            Prim3D p = {0};
+            fill_prim3d_from_turtle(vm, &p);
+            p.type = PRIM3D_LOFT_SEG;
+            p.px = vm->loft_pos[k][0]; p.py = vm->loft_pos[k][1]; p.pz = vm->loft_pos[k][2];
+            p.fx = fx; p.fy = fy; p.fz = fz;
+            p.ux = ux; p.uy = uy; p.uz = uz;
+            p.p0 = seg_len;
+            p.p1 = (float)startA;
+            p.p2 = (float)startB;
+            p.p3 = (float)M;
+            p.round_r = round_r;
+            emit_prim3d(vm, p);
+        }
+
+        vm->loft_count = prev_cnt;
+        return;
+    }
+
+    if (seq(cmd, "twist")) {
+        float k = (float)val_as_num(eval_arg_named(vm, a, ac, "k", 0, make_num(0.6)));
+        push_turtle(vm);
+        vm->turtle.twist_k += k;
+        exec_list(vm, &s->as.block_cmd_stmt.body);
+        pop_turtle(vm);
+        return;
+    }
+
+    if (seq(cmd, "bend")) {
+        float k = (float)val_as_num(eval_arg_named(vm, a, ac, "k", 0, make_num(0.3)));
+        push_turtle(vm);
+        vm->turtle.bend_k += k;
+        exec_list(vm, &s->as.block_cmd_stmt.body);
+        pop_turtle(vm);
+        return;
+    }
+
+    if (seq(cmd, "mirror")) {
+        LogoVal ax_v = eval_arg_named(vm, a, ac, "axis", 0, make_sym("x"));
+        float off = (float)val_as_num(eval_arg_named(vm, a, ac, "offset", 1, make_num(0.0)));
+        int axis = 0; /* 0=x, 1=y, 2=z */
+        if (seq(ax_v.str, "y")) axis = 1;
+        else if (seq(ax_v.str, "z")) axis = 2;
+
+        int start_3d = vm->scene.prim3d_count;
+        int start_2d = vm->scene.prim2d_count;
+        int start_sp = vm->scene.sprite_count;
+        int start_md = vm->scene.model_count;
+
+        push_turtle(vm);
+        exec_list(vm, &s->as.block_cmd_stmt.body);
+        pop_turtle(vm);
+
+        if (vm->scene.mode == RENDER_MODE_3D) {
+            float nx = (axis == 0) ? vm->turtle.rx : ((axis == 1) ? vm->turtle.ux : vm->turtle.fx);
+            float ny = (axis == 0) ? vm->turtle.ry : ((axis == 1) ? vm->turtle.uy : vm->turtle.fy);
+            float nz = (axis == 0) ? vm->turtle.rz : ((axis == 1) ? vm->turtle.uz : vm->turtle.fz);
+            float mx = vm->turtle.x + nx * off;
+            float my = vm->turtle.y + ny * off;
+            float mz = vm->turtle.z + nz * off;
+
+            int end_3d = vm->scene.prim3d_count;
+            int slice_len = end_3d - start_3d;
+            bool fits = (end_3d + slice_len <= SCENE_MAX_3D_PRIMS);
+            for (int i = start_3d; i < end_3d; i++) {
+                Prim3D m = vm->scene.prims3d[i];
+                if (m.op_type == OP3D_GROUP_PUSH) {
+                    float dp = (m.px - mx) * nx + (m.py - my) * ny + (m.pz - mz) * nz;
+                    m.px -= 2.0f * dp * nx;
+                    m.py -= 2.0f * dp * ny;
+                    m.pz -= 2.0f * dp * nz;
+                    if (fits && m.p0 > 0.0f) m.p1 += (float)slice_len;
+                    else m.p0 = 0.0f;
+                    emit_prim3d_ctrl(vm, m, vm->scene.total_draw_ops);
+                    continue;
+                }
+                if (m.op_type == OP3D_GROUP_POP || m.op_type == OP3D_SHELL) {
+                    emit_prim3d_ctrl(vm, m, vm->scene.total_draw_ops - 1);
+                    continue;
+                }
+                float dp = (m.px - mx) * nx + (m.py - my) * ny + (m.pz - mz) * nz;
+                m.px -= 2.0f * dp * nx;
+                m.py -= 2.0f * dp * ny;
+                m.pz -= 2.0f * dp * nz;
+                float df = m.fx * nx + m.fy * ny + m.fz * nz;
+                m.fx -= 2.0f * df * nx;
+                m.fy -= 2.0f * df * ny;
+                m.fz -= 2.0f * df * nz;
+                float du = m.ux * nx + m.uy * ny + m.uz * nz;
+                m.ux -= 2.0f * du * nx;
+                m.uy -= 2.0f * du * ny;
+                m.uz -= 2.0f * du * nz;
+                emit_prim3d(vm, m);
+            }
+            int end_md = vm->scene.model_count;
+            for (int i = start_md; i < end_md && vm->scene.model_count < SCENE_MAX_MODELS; i++) {
+                PrimModel md = vm->scene.models[i];
+                float dp = (md.px - mx) * nx + (md.py - my) * ny + (md.pz - mz) * nz;
+                md.px -= 2.0f * dp * nx; md.py -= 2.0f * dp * ny; md.pz -= 2.0f * dp * nz;
+                float df = md.fx * nx + md.fy * ny + md.fz * nz;
+                md.fx -= 2.0f * df * nx; md.fy -= 2.0f * df * ny; md.fz -= 2.0f * df * nz;
+                float du = md.ux * nx + md.uy * ny + md.uz * nz;
+                md.ux -= 2.0f * du * nx; md.uy -= 2.0f * du * ny; md.uz -= 2.0f * du * nz;
+                md.draw_seq = vm->scene.total_draw_ops++;
+                vm->scene.models[vm->scene.model_count++] = md;
+            }
+            int end_sp = vm->scene.sprite_count;
+            for (int i = start_sp; i < end_sp && vm->scene.sprite_count < SCENE_MAX_SPRITES; i++) {
+                PrimSprite sp = vm->scene.sprites[i];
+                float dp = (sp.x - mx) * nx + (sp.y - my) * ny + (sp.z - mz) * nz;
+                sp.x -= 2.0f * dp * nx; sp.y -= 2.0f * dp * ny; sp.z -= 2.0f * dp * nz;
+                sp.flip_x = !sp.flip_x;
+                sp.draw_seq = vm->scene.total_draw_ops++;
+                vm->scene.sprites[vm->scene.sprite_count++] = sp;
+            }
+        } else {
+            int end_2d = vm->scene.prim2d_count;
+            float cx = vm->turtle.x + ((axis == 0) ? off : 0.0f);
+            float cy = vm->turtle.y + ((axis == 1) ? off : 0.0f);
+            for (int i = start_2d; i < end_2d; i++) {
+                Prim2D m = vm->scene.prims2d[i];
+                if (m.op_type == OP3D_GROUP_PUSH || m.op_type == OP3D_GROUP_POP || m.op_type == OP3D_SHELL) {
+                    emit_prim2d_ctrl(vm, m, (m.op_type == OP3D_GROUP_PUSH) ? vm->scene.total_draw_ops : (vm->scene.total_draw_ops - 1));
+                    continue;
+                }
+                if (axis == 0) {
+                    m.x0 = 2.0f * cx - m.x0;
+                    if (m.type == PRIM2D_SEGMENT || m.type == PRIM2D_TRIANGLE) m.x1 = 2.0f * cx - m.x1;
+                    if (m.type == PRIM2D_TRIANGLE) m.x2 = 2.0f * cx - m.x2;
+                    if (m.type == PRIM2D_RECT) m.radius = -m.radius;
+                } else {
+                    m.y0 = 2.0f * cy - m.y0;
+                    if (m.type == PRIM2D_SEGMENT || m.type == PRIM2D_TRIANGLE) m.y1 = 2.0f * cy - m.y1;
+                    if (m.type == PRIM2D_TRIANGLE) m.y2 = 2.0f * cy - m.y2;
+                    if (m.type == PRIM2D_RECT) m.radius = -m.radius;
+                }
+                emit_prim2d_ctrl(vm, m, vm->scene.total_draw_ops++);
+            }
+        }
+        return;
+    }
+
+    if (seq(cmd, "grid")) {
+        int nx   = (int)val_as_num(eval_arg_named(vm, a, ac, "nx", 0, make_num(2)));
+        int nz   = (int)val_as_num(eval_arg_named(vm, a, ac, "nz", 1,
+                       eval_arg_named(vm, a, ac, "ny", 1, make_num(2))));
+        float dx = (float)val_as_num(eval_arg_named(vm, a, ac, "dx", 2, make_num(2.0)));
+        float dz = (float)val_as_num(eval_arg_named(vm, a, ac, "dz", 3,
+                       eval_arg_named(vm, a, ac, "dy", 3, make_num(dx))));
+        if (nx < 1) nx = 1;
+        if (nz < 1) nz = 1;
+        if (nx * nz > 256) { nx = 16; nz = 16; }
+
+        TurtleState base = vm->turtle;
+        for (int ix = 0; ix < nx && !vm->has_error && !vm->stopping; ix++) {
+            float ox = ((float)ix - (float)(nx - 1) * 0.5f) * dx;
+            for (int iz = 0; iz < nz && !vm->has_error && !vm->stopping; iz++) {
+                float oz = ((float)iz - (float)(nz - 1) * 0.5f) * dz;
+                push_turtle(vm);
+                vm->turtle = base;
+                if (vm->scene.mode == RENDER_MODE_3D) {
+                    vm->turtle.x += base.rx * ox + base.fx * oz;
+                    vm->turtle.y += base.ry * ox + base.fy * oz;
+                    vm->turtle.z += base.rz * ox + base.fz * oz;
+                } else {
+                    vm->turtle.x += ox;
+                    vm->turtle.y += oz;
+                }
+                exec_list(vm, &s->as.block_cmd_stmt.body);
+                pop_turtle(vm);
+            }
+        }
+        return;
+    }
+
+    if (seq(cmd, "polar")) {
+        int n       = (int)val_as_num(eval_arg_named(vm, a, ac, "n", 0, make_num(6)));
+        float rad   = (float)val_as_num(eval_arg_named(vm, a, ac, "radius", 1, make_num(3.0)));
+        float start = (float)val_as_num(eval_arg_named(vm, a, ac, "start", 2, make_num(0.0)));
+        if (n < 1) n = 1;
+        if (n > 64) n = 64;
+
+        TurtleState base = vm->turtle;
+        for (int i = 0; i < n && !vm->has_error && !vm->stopping; i++) {
+            float deg = start + (float)i * (360.0f / (float)n);
+            push_turtle(vm);
+            vm->turtle = base;
+            if (vm->scene.mode == RENDER_MODE_3D) {
+                float r_ang = -deg * DEG2RAD_F;
+                vec3_rotate_axis(&vm->turtle.fx, &vm->turtle.fy, &vm->turtle.fz,
+                                 vm->turtle.ux, vm->turtle.uy, vm->turtle.uz, r_ang);
+                turtle_reortho(&vm->turtle);
+                vm->turtle.x += vm->turtle.fx * rad;
+                vm->turtle.y += vm->turtle.fy * rad;
+                vm->turtle.z += vm->turtle.fz * rad;
+            } else {
+                float r_ang = (base.heading + deg) * DEG2RAD_F;
+                vm->turtle.heading = base.heading + deg;
+                vm->turtle.x += sinf(r_ang) * rad;
+                vm->turtle.y += (vm->scene.mode == RENDER_MODE_RETRO ? -cosf(r_ang) : cosf(r_ang)) * rad;
+            }
+            exec_list(vm, &s->as.block_cmd_stmt.body);
+            pop_turtle(vm);
+        }
+        return;
+    }
+
+    if (seq(cmd, "extrude") || seq(cmd, "revolve")) {
+        bool is_extrude = seq(cmd, "extrude");
+        float param0 = is_extrude
+            ? (float)val_as_num(eval_arg_named(vm, a, ac, "height", 0,
+                  eval_arg_named(vm, a, ac, "h", 0, make_num(1.0)))) * 0.5f
+            : (float)val_as_num(eval_arg_named(vm, a, ac, "offset", 0, make_num(0.0)));
+        float round_r = (float)val_as_num(eval_arg_named(vm, a, ac, "round", -1,
+                            eval_arg_named(vm, a, ac, "bevel", -1, make_num(0.0))));
+        if (round_r < 0.0f) round_r = 0.0f;
+        LogoVal anc_v = eval_arg_named(vm, a, ac, "anchor", -1, make_sym(""));
+        int anchor = parse_anchor_sym(anc_v.str, vm->turtle.anchor);
+
+        bool prev_rec = vm->recording_profile;
+        int prev_cnt  = vm->prof_count;
+        float prev_tx = vm->prof_tx, prev_ty = vm->prof_ty, prev_hdg = vm->prof_heading;
+
+        vm->recording_profile = true;
+        vm->prof_count = 0;
+        vm->prof_tx = 0.0f;
+        vm->prof_ty = 0.0f;
+        vm->prof_heading = 0.0f;
+        exec_list(vm, &s->as.block_cmd_stmt.body);
+        vm->recording_profile = prev_rec;
+
+        int n = vm->prof_count;
+        if (n >= 3) {
+            float dx = vm->prof_x[n - 1] - vm->prof_x[0];
+            float dy = vm->prof_y[n - 1] - vm->prof_y[0];
+            if (dx * dx + dy * dy < 1e-6f) n--;
+        }
+
+        if (n >= 3 && vm->scene.poly_pt_count + n <= SCENE_MAX_POLY_PTS) {
+            int start = vm->scene.poly_pt_count;
+            float min_y = vm->prof_y[0], max_y = vm->prof_y[0];
+            for (int i = 0; i < n; i++) {
+                vm->scene.poly_pts[(start + i) * 2 + 0] = vm->prof_x[i];
+                vm->scene.poly_pts[(start + i) * 2 + 1] = vm->prof_y[i];
+                if (vm->prof_y[i] < min_y) min_y = vm->prof_y[i];
+                if (vm->prof_y[i] > max_y) max_y = vm->prof_y[i];
+            }
+            vm->scene.poly_pt_count += n;
+
+            Prim3D p = {0};
+            fill_prim3d_from_turtle(vm, &p);
+            p.type = is_extrude ? PRIM3D_EXTRUDE : PRIM3D_REVOLVE;
+            p.p0 = is_extrude ? fmaxf(param0, 0.002f) : param0;
+            p.p1 = (float)start;
+            p.p2 = (float)n;
+            p.round_r = round_r;
+
+            if (is_extrude) {
+                apply_anchor_offset(&p, anchor, p.p0 + round_r);
+            } else {
+                if (anchor == ANCHOR_BOTTOM) {
+                    float shift = -(min_y - round_r);
+                    p.px += p.ux * shift; p.py += p.uy * shift; p.pz += p.uz * shift;
+                } else if (anchor == ANCHOR_TOP) {
+                    float shift = -(max_y + round_r);
+                    p.px += p.ux * shift; p.py += p.uy * shift; p.pz += p.uz * shift;
+                }
+            }
+            emit_prim3d(vm, p);
+        }
+
+        vm->prof_count = prev_cnt;
+        vm->prof_tx = prev_tx;
+        vm->prof_ty = prev_ty;
+        vm->prof_heading = prev_hdg;
         return;
     }
 }
@@ -1704,6 +3127,7 @@ void logo_vm_init(LogoVM *vm, LogoProgram *prog) {
     vm->current_actor = -1;
     vm->spawner_actor = -1;
     logo_scene_defaults(&vm->base_scene);
+    vm->base_scene.baked_meshes = &vm->baked_meshes;
     vm->scene = vm->base_scene;
     turtle_reset(&vm->turtle);
 
@@ -1728,6 +3152,7 @@ void logo_vm_run_init(LogoVM *vm, LogoHostInput input) {
     vm->current_actor = -1;
     vm->msg_count = 0;
     logo_scene_defaults(&vm->scene);
+    vm->scene.baked_meshes = &vm->baked_meshes;
     turtle_reset(&vm->turtle);
     vm->turtle_sp = 0;
     vm->call_depth = 0;
@@ -1737,6 +3162,7 @@ void logo_vm_run_init(LogoVM *vm, LogoHostInput input) {
     exec_list(vm, &vm->prog->top_level);
     deliver_actor_messages(vm);
     reap_despawned_actors(vm);
+    vm->scene.baked_meshes = &vm->baked_meshes;
     vm->base_scene = vm->scene;
 }
 
@@ -1749,14 +3175,17 @@ void logo_vm_run_frame(LogoVM *vm, double time, double dt, LogoHostInput input) 
 
     /* Reset per-frame scene primitives while keeping init-configured mode/FX/sky/light */
     vm->scene = vm->base_scene;
+    vm->scene.baked_meshes = &vm->baked_meshes;
     if (vm->on_frame || vm->actor_def_count > 0) {
         vm->scene.prim2d_count = 0;
         vm->scene.prim3d_count = 0;
+        vm->scene.poly_pt_count = 0;
         vm->scene.sprite_count = 0;
         vm->scene.model_count = 0;
         vm->scene.total_draw_ops = 0;
         vm->scene.frame_msg_count = 0;
         vm->scene.debug_msg_count = 0;
+        vm->scene.debug_probe_count = 0;
     }
 
     if (vm->on_frame) {

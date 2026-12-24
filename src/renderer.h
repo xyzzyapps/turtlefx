@@ -6,7 +6,10 @@
 #include <time.h>
 
 #define RENDERER_MAX_CACHED_TEXTURES 64
-#define RENDERER_MAX_CACHED_MODELS   32
+#define RENDERER_MAX_CACHED_MODELS   48
+#define MAT_ATLAS_TILE               128
+#define MAT_ATLAS_COLS               4
+#define MAT_ATLAS_ROWS               2
 
 typedef struct {
     char path[256];
@@ -19,6 +22,8 @@ typedef struct {
     char path[256];
     Model model;
     bool loaded;
+    bool is_baked;
+    uint32_t baked_version;
 } CachedModel;
 
 typedef struct {
@@ -29,6 +34,11 @@ typedef struct {
     Shader sh_post;
     Shader sh_billboard;
     Shader sh_model;
+    Shader sh_shadow;
+
+    /* Optional dynamically spliced 3D raymarcher (`sdf_shader` / `material_shader`) */
+    Shader sh_3d_custom;
+    uint64_t custom_3d_hash;
 
     /* Optional hot-reloaded user custom fragment shader (file or inline multiline GLSL) */
     Shader sh_custom;
@@ -49,9 +59,16 @@ typedef struct {
 
     /* GPU primitive data textures (RGBA32F, POINT filtered) */
     Texture2D prim2d_tex;   /* SCENE_MAX_2D_PRIMS x 4 */
-    Texture2D prim3d_tex;   /* SCENE_MAX_3D_PRIMS x 5 */
+    Texture2D prim3d_tex;   /* SCENE_MAX_3D_PRIMS x 12 (rows 0-10 prims, row 11 poly_pts) */
     float *prim2d_buf;
     float *prim3d_buf;
+
+    /* 3D triplanar material texture atlas (512x256 = 4x2 tiles of 128x128) */
+    Texture2D mat_atlas;
+    uint64_t mat_atlas_hashes[SCENE_MAX_MAT_TEXTURES];
+
+    /* Shared directional shadow map (1024x1024 RGBA8 24-bit depth-packed) */
+    RenderTexture2D shadow_rt;
 
     /* Offscreen render targets */
     RenderTexture2D scene_rt;

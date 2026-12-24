@@ -40,7 +40,7 @@ jobs:
           RAYLIB_LIB=$(ls /tmp/raylib/src/libraylib*.a | head -n 1)
           echo "Using raylib static lib: $RAYLIB_LIB"
           emcc -std=c11 -O2 -Wall -Wextra -Wno-unused-parameter \
-            src/main.c src/logo_parser.c src/logo_vm.c src/renderer.c \
+            src/main.c src/logo_parser.c src/logo_vm.c src/renderer.c src/sdf_cpu.c \
             -Isrc -I/tmp/raylib/src \
             "$RAYLIB_LIB" \
             -DPLATFORM_WEB -DGRAPHICS_API_OPENGL_ES3 \

@@ -747,7 +747,16 @@ static bool is_block_cmd(const char *name) {
     return str_eq_ci(name, "branch") || str_eq_ci(name, "save") ||
            str_eq_ci(name, "at") || str_eq_ci(name, "offset") ||
            str_eq_ci(name, "fill") || str_eq_ci(name, "smooth") ||
-           str_eq_ci(name, "carve");
+           str_eq_ci(name, "carve") || str_eq_ci(name, "solid") ||
+           str_eq_ci(name, "intersect") || str_eq_ci(name, "smooth_carve") ||
+           str_eq_ci(name, "smooth_cut") || str_eq_ci(name, "smooth_intersect") ||
+           str_eq_ci(name, "shell") || str_eq_ci(name, "mirror") ||
+           str_eq_ci(name, "twist") || str_eq_ci(name, "bend") ||
+           str_eq_ci(name, "grid") || str_eq_ci(name, "polar") ||
+           str_eq_ci(name, "extrude") || str_eq_ci(name, "revolve") ||
+           str_eq_ci(name, "tag") || str_eq_ci(name, "paint") ||
+           str_eq_ci(name, "mesh") || str_eq_ci(name, "domain") ||
+           str_eq_ci(name, "loft") || str_eq_ci(name, "section");
 }
 
 /* Bare-command arity (allows chaining multiple commands on a single line: `pu fd 10 rt 90 pd`) */
@@ -772,13 +781,19 @@ static int bare_command_arity(const char *name) {
         str_eq_ci(name, "light") || str_eq_ci(name, "fx") ||
         str_eq_ci(name, "play") || str_eq_ci(name, "look_at") ||
         str_eq_ci(name, "sprite") || str_eq_ci(name, "billboard") ||
-        str_eq_ci(name, "model")) return 1;
+        str_eq_ci(name, "model") || str_eq_ci(name, "anchor") ||
+        str_eq_ci(name, "export_mesh") || str_eq_ci(name, "plane") ||
+        str_eq_ci(name, "align_up") || str_eq_ci(name, "sdf_shader") ||
+        str_eq_ci(name, "material_shader") || str_eq_ci(name, "custom_sdf")) return 1;
 
     if (str_eq_ci(name, "rect") || str_eq_ci(name, "capsule") ||
         str_eq_ci(name, "cylinder") || str_eq_ci(name, "cone") ||
-        str_eq_ci(name, "torus")) return 2;
+        str_eq_ci(name, "torus") || str_eq_ci(name, "pt") ||
+        str_eq_ci(name, "point") || str_eq_ci(name, "orient")) return 2;
 
-    if (str_eq_ci(name, "box")) return 3;
+    if (str_eq_ci(name, "box") || str_eq_ci(name, "pipe") ||
+        str_eq_ci(name, "wedge") || str_eq_ci(name, "prism") ||
+        str_eq_ci(name, "round_cone")) return 3;
 
     return 0;
 }

@@ -55,15 +55,17 @@
       <div class="section-head">
         <div>
           <div class="section-index">00 / LIVE WEBASSEMBLY STUDIO (C11 + RAYLIB 5.5 + WEBGL 2.0)</div>
-          <h2>Play All 7 Demos &amp; the Slow-Motion Turtle Debugger Live</h2>
+          <h2>Play All 9 Demos &amp; the Slow-Motion Turtle Debugger Live</h2>
           <p>
             This is the <strong>real C11 + raylib engine compiled to WebAssembly</strong> — running 3D SDF raymarching,
-            <code>.obj</code> models, 2.5D sprites, custom GLSL shaders, Actors, and <code>-debug</code> slow-motion playback directly in your browser.
+            2D &amp; 3D scoped CSG (<code>solid</code>, <code>carve</code>, <code>intersect</code>, <code>shell</code>, <code>paint</code>),
+            GPU <code>domain</code> repetition, multi-section <code>loft</code>, inline GLSL <code>sdf_shader</code>/<code>material_shader</code>,
+            Surface Nets <code>mesh</code> baking with shared shadow maps &amp; <code>mesh_raycast</code>, Actors, and <code>-debug</code> BVH + probe inspection directly in your browser.
           </p>
         </div>
       </div>
 
-      <!-- 7 Built-in Examples Selector -->
+      <!-- 9 Built-in Examples Selector -->
       <div class="wasm-bar" role="tablist" aria-label="Live WASM demos">
         <button class="preset-btn" data-demo="0">1. Retro Arcade</button>
         <button class="preset-btn" data-demo="1">2. Neon 2D</button>
@@ -72,6 +74,8 @@
         <button class="preset-btn" data-demo="4">5. Custom GLSL</button>
         <button class="preset-btn" data-demo="5">6. Actor Swarm</button>
         <button class="preset-btn active" data-demo="6">7. Hades Courtyard</button>
+        <button class="preset-btn" data-demo="7">8. CSG Dungeon</button>
+        <button class="preset-btn" data-demo="8">9. Advanced Ops</button>
       </div>
 
       <!-- Interactive -debug Slow-Motion & Simulated Clock Controls -->
@@ -92,6 +96,8 @@
           <button class="link-btn" data-launch-debug="2">3D Tree</button>
           <button class="link-btn" data-launch-debug="5">Actor Swarm</button>
           <button class="link-btn" data-launch-debug="6">Hades Hit Arrows</button>
+          <button class="link-btn" data-launch-debug="7">CSG Dungeon</button>
+          <button class="link-btn" data-launch-debug="8">Probes + BVH</button>
         </div>
       </div>
 
@@ -304,12 +310,12 @@ fx fog(color: #0f380f, near: 8, far: 22)
           </ul>
         </div>
         <div>
-          <h4>3D Primitives</h4>
+          <h4>3D CSG, Domains &amp; Meshes</h4>
           <ul>
-            <li><code>sphere(r)</code>, <code>box(w, h, d)</code></li>
-            <li><code>capsule(len, r)</code>, <code>torus(R, r)</code></li>
-            <li><code>smooth 0.5 [ ... ]</code> — blend</li>
-            <li><code>carve [ ... ]</code> — subtract</li>
+            <li><code>domain(repeat:, radial:, scale:)</code>, <code>loft</code></li>
+            <li><code>extrude</code>, <code>revolve</code>, <code>mesh("id")</code>, <code>.glb</code></li>
+            <li><code>solid</code>, <code>carve</code>, <code>intersect</code>, <code>smooth</code>, <code>shell</code>, <code>paint</code> (2D &amp; 3D)</li>
+            <li><code>sdf_shader</code>, <code>material_shader</code>, <code>raycast_hit</code>, <code>mesh_raycast</code></li>
           </ul>
         </div>
         <div>
@@ -340,8 +346,8 @@ cmake --build build
 .\build\turtlefx.exe</code></pre>
       </div>
       <p class="small-note">
-        Press <strong>1–4</strong> to switch examples, <strong>Arrows / Space</strong> to play Retro Arcade,
-        <strong>F12</strong> to save a screenshot, and edit any <code>.logo</code> file to hot-reload live.
+        Press <strong>1–9</strong> to switch examples, <strong>WASD / Arrows / Space</strong> to play,
+        <strong>F5</strong> for Slow-Mo Debug (with BVH spheres &amp; raycast probes), <strong>F12</strong> to save a screenshot, and edit any <code>.logo</code> file to hot-reload live.
       </p>
     </section>
   </main>
