@@ -106,7 +106,8 @@ typedef enum {
     OP3D_GROUP_PUSH = 6,
     OP3D_GROUP_POP = 7,
     OP3D_SHELL = 8,
-    OP3D_PAINT = 9          /* Geometry-preserving material/color override volume */
+    OP3D_PAINT = 9,         /* Geometry-preserving material/color override volume */
+    OP3D_BVH_SKIP = 10      /* Internal GPU-only union BVH bounding sphere skip (0 stack) */
 } Op3DType;
 
 typedef enum {

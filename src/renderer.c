@@ -1,4 +1,5 @@
 #include "renderer.h"
+#include "sdf_cpu.h"
 #include "shaders.h"
 
 #include <math.h>
@@ -205,6 +206,19 @@ static void ensure_scene_rt(LogoRenderer *r, int w, int h, bool pixel_filter) {
     }
     SetTextureFilter(r->scene_rt.texture, pixel_filter ? TEXTURE_FILTER_POINT : TEXTURE_FILTER_BILINEAR);
     SetTextureWrap(r->scene_rt.texture, TEXTURE_WRAP_CLAMP);
+}
+
+static void ensure_prepass_rt(LogoRenderer *r, int w, int h) {
+    if (w < 8) w = 8;
+    if (h < 8) h = 8;
+    if (r->prepass_w != w || r->prepass_h != h) {
+        if (r->prepass_rt.id != 0) UnloadRenderTexture(r->prepass_rt);
+        r->prepass_rt = LoadRenderTexture(w, h);
+        SetTextureFilter(r->prepass_rt.texture, TEXTURE_FILTER_POINT);
+        SetTextureWrap(r->prepass_rt.texture, TEXTURE_WRAP_CLAMP);
+        r->prepass_w = w;
+        r->prepass_h = h;
+    }
 }
 
 static void ensure_bloom_rts(LogoRenderer *r, int w, int h) {
@@ -489,10 +503,10 @@ void renderer_init(LogoRenderer *r) {
     r->white_tex = LoadTextureFromImage(white);
     UnloadImage(white);
 
-    r->prim2d_tex = make_float_data_tex(SCENE_MAX_2D_PRIMS, 4);
-    r->prim3d_tex = make_float_data_tex(SCENE_MAX_3D_PRIMS, 12);
+    r->prim2d_tex = make_float_data_tex(4, SCENE_MAX_2D_PRIMS);
+    r->prim3d_tex = make_float_data_tex(16, 1024);
     r->prim2d_buf = (float *)calloc((size_t)SCENE_MAX_2D_PRIMS * 4 * 4, sizeof(float));
-    r->prim3d_buf = (float *)calloc((size_t)SCENE_MAX_3D_PRIMS * 12 * 4, sizeof(float));
+    r->prim3d_buf = (float *)calloc((size_t)1024 * 16 * 4, sizeof(float));
 
     Image atlas_img = GenImageColor(MAT_ATLAS_COLS * MAT_ATLAS_TILE, MAT_ATLAS_ROWS * MAT_ATLAS_TILE, WHITE);
     r->mat_atlas = LoadTextureFromImage(atlas_img);
@@ -531,6 +545,7 @@ void renderer_shutdown(LogoRenderer *r) {
     UnloadTexture(r->prim3d_tex);
     UnloadTexture(r->mat_atlas);
     if (r->shadow_rt.id != 0) UnloadRenderTexture(r->shadow_rt);
+    if (r->prepass_rt.id != 0) UnloadRenderTexture(r->prepass_rt);
     if (r->scene_rt.id != 0) UnloadRenderTexture(r->scene_rt);
     if (r->post_rt.id != 0) UnloadRenderTexture(r->post_rt);
     if (r->bloom_a.id != 0) UnloadRenderTexture(r->bloom_a);
@@ -542,98 +557,450 @@ void renderer_shutdown(LogoRenderer *r) {
 
 static void upload_prims2d(LogoRenderer *r, const SceneIR *s) {
     int n = s->prim2d_count;
-    int stride = SCENE_MAX_2D_PRIMS * 4;
+    if (n > SCENE_MAX_2D_PRIMS) n = SCENE_MAX_2D_PRIMS;
+    /* Row-per-primitive layout (4 x SCENE_MAX_2D_PRIMS): 4 contiguous vec4s = 64B cache line */
     for (int i = 0; i < n; i++) {
         const Prim2D *p = &s->prims2d[i];
-        float *row0 = r->prim2d_buf + 0 * stride + i * 4;
-        float *row1 = r->prim2d_buf + 1 * stride + i * 4;
-        float *row2 = r->prim2d_buf + 2 * stride + i * 4;
-        float *row3 = r->prim2d_buf + 3 * stride + i * 4;
-
-        row0[0] = (float)p->type; row0[1] = p->x0; row0[2] = p->y0; row0[3] = p->x1;
-        row1[0] = p->y1;          row1[1] = p->x2; row1[2] = p->y2; row1[3] = p->radius;
-        row2[0] = p->r;           row2[1] = p->g;  row2[2] = p->b;  row2[3] = p->a;
-        row3[0] = p->glow;        row3[1] = (float)p->blend; row3[2] = p->smooth_k; row3[3] = (float)p->op_type;
+        float *row = r->prim2d_buf + (size_t)i * 16;
+        row[ 0] = (float)p->type; row[ 1] = p->x0; row[ 2] = p->y0; row[ 3] = p->x1;
+        row[ 4] = p->y1;          row[ 5] = p->x2; row[ 6] = p->y2; row[ 7] = p->radius;
+        row[ 8] = p->r;           row[ 9] = p->g;  row[10] = p->b;  row[11] = p->a;
+        row[12] = p->glow;        row[13] = (float)p->blend; row[14] = p->smooth_k; row[15] = (float)p->op_type;
     }
-    if (n > 0) UpdateTexture(r->prim2d_tex, r->prim2d_buf);
+    if (n > 0) {
+        UpdateTextureRec(r->prim2d_tex, (Rectangle){0.0f, 0.0f, 4.0f, (float)n}, r->prim2d_buf);
+    }
 }
 
-static int upload_prims3d(LogoRenderer *r, const SceneIR *s) {
+#define GPU_PRIM3D_TEX_W   16
+#define GPU_MAX_3D_PRIMS   768
+#define GPU_POLY_ROW_BASE  768
+#define GPU_LIGHT_ROW_BASE 832
+#define GPU_MAX_LIGHTS     512
+
+typedef struct {
+    int prim_count;
+    int emissive_count;
+    int has_bounds;
+    float bmin[3];
+    float bmax[3];
+} GpuScene3DInfo;
+
+typedef struct {
+    int src_start;
+    int src_end;       /* exclusive; single prim has src_end = src_start + 1; group has [push .. pop+1) */
+    float bmin[3];
+    float bmax[3];
+    float cen[3];
+    float rad;
+    float origin_r;
+    bool convex_self;
+} BvhUnit;
+
+static bool prim3d_is_convex_shape(int type) {
+    return type == PRIM3D_SPHERE || type == PRIM3D_CAPSULE || type == PRIM3D_BOX ||
+           type == PRIM3D_CYLINDER || type == PRIM3D_CONE || type == PRIM3D_WEDGE ||
+           type == PRIM3D_PRISM || type == PRIM3D_ROUND_CONE;
+}
+
+static void write_gpu_prim3d_row(float *buf, int row, const Prim3D *p, float origin_r, bool convex_self) {
+    float *base = buf + (size_t)row * GPU_PRIM3D_TEX_W * 4;
+    float sx = (p->scale_x > 0.001f) ? p->scale_x : 1.0f;
+    float sy = (p->scale_y > 0.001f) ? p->scale_y : 1.0f;
+    float sz = (p->scale_z > 0.001f) ? p->scale_z : 1.0f;
+    bool is_geom = (p->op_type < OP3D_GROUP_PUSH);
+    bool has_dom = is_geom &&
+                   (p->dom_flags > 0.5f || p->rep_radial >= 2.0f ||
+                    p->rep_x > 0.001f || p->rep_y > 0.001f || p->rep_z > 0.001f ||
+                    fabsf(sx - 1.0f) > 1e-3f || fabsf(sy - 1.0f) > 1e-3f || fabsf(sz - 1.0f) > 1e-3f);
+    bool has_deform = is_geom &&
+                      (fabsf(p->round_r) > 1e-4f || fabsf(p->twist_k) > 1e-3f ||
+                       fabsf(p->bend_k) > 1e-3f || p->type == PRIM3D_PLANE);
+    bool self_skip = convex_self && is_geom && (p->op_type == OP3D_UNION) &&
+                     !has_dom && fabsf(p->twist_k) <= 1e-3f && fabsf(p->bend_k) <= 1e-3f &&
+                     prim3d_is_convex_shape(p->type);
+    int op_flags = p->op_type + (has_dom ? 16 : 0) + (has_deform ? 32 : 0) + (self_skip ? 64 : 0);
+
+    /* Col 0..3 (bytes 0..63 = 1 GPU L1 cache line): hot geometry + bounds */
+    base[ 0] = p->px; base[ 1] = p->py; base[ 2] = p->pz; base[ 3] = p->p0;
+    base[ 4] = (float)p->type;
+    base[ 5] = (float)op_flags;
+    base[ 6] = p->smooth_k;
+    base[ 7] = (p->op_type == OP3D_GROUP_PUSH || p->op_type == OP3D_BVH_SKIP) ? p->p1 : origin_r;
+    base[ 8] = p->fx; base[ 9] = p->fy; base[10] = p->fz; base[11] = p->p1;
+    base[12] = p->ux; base[13] = p->uy; base[14] = p->uz; base[15] = p->p2;
+
+    /* Col 4..11: lazy-fetched color, deformation, material & domain params */
+    base[16] = p->r;          base[17] = p->g;          base[18] = p->b;          base[19] = (float)p->mat_type;
+    base[20] = p->round_r;    base[21] = p->twist_k;    base[22] = p->bend_k;     base[23] = p->extra;
+    base[24] = p->metallic;   base[25] = p->tex_slot;   base[26] = p->tex_scale;  base[27] = p->emissive;
+    base[28] = p->rep_x;      base[29] = p->rep_y;      base[30] = p->rep_z;      base[31] = p->rep_radial;
+    base[32] = p->rep_cx;     base[33] = p->rep_cy;     base[34] = p->rep_cz;     base[35] = p->dom_flags;
+    base[36] = sx;            base[37] = sy;            base[38] = sz;            base[39] = p->p3;
+    base[40] = p->radial_r;   base[41] = p->custom_id;  base[42] = p->mat_p0;     base[43] = p->mat_p1;
+    base[44] = p->mat_param;  base[45] = 0.0f;          base[46] = 0.0f;          base[47] = 0.0f;
+}
+
+static void emit_prim_slice_raw(float *buf, int *out_count, int max_out,
+                                const SceneIR *s, int start, int end,
+                                const float *orig_r_arr, const bool *convex_safe) {
+    int open_push[8];
+    bool open_has_bound[8];
+    int depth = 0;
+    for (int i = start; i < end && *out_count < max_out; i++) {
+        const Prim3D *p = &s->prims3d[i];
+        int row = (*out_count)++;
+        if (p->op_type == OP3D_GROUP_PUSH) {
+            write_gpu_prim3d_row(buf, row, p, 0.0f, false);
+            if (depth < 8) {
+                open_push[depth] = row;
+                open_has_bound[depth] = (p->p0 > 0.001f);
+            }
+            depth++;
+        } else if (p->op_type == OP3D_GROUP_POP) {
+            write_gpu_prim3d_row(buf, row, p, 0.0f, false);
+            if (depth > 0) {
+                depth--;
+                if (depth < 8 && open_has_bound[depth]) {
+                    buf[(size_t)open_push[depth] * GPU_PRIM3D_TEX_W * 4 + 7] = (float)row;
+                }
+            }
+        } else {
+            write_gpu_prim3d_row(buf, row, p, orig_r_arr[i], convex_safe[i]);
+        }
+    }
+}
+
+static void emit_bvh_union_units(float *buf, int *out_count, int max_out,
+                                 const SceneIR *s, BvhUnit *units, int start, int count,
+                                 int levels_left, const float *orig_r_arr, const bool *convex_safe) {
+    if (count <= 0) return;
+
+    int total_rows = 0;
+    float bmin[3] = { 1e9f,  1e9f,  1e9f};
+    float bmax[3] = {-1e9f, -1e9f, -1e9f};
+    float cmin[3] = { 1e9f,  1e9f,  1e9f};
+    float cmax[3] = {-1e9f, -1e9f, -1e9f};
+    for (int k = 0; k < count; k++) {
+        const BvhUnit *u = &units[start + k];
+        total_rows += (u->src_end - u->src_start);
+        for (int a = 0; a < 3; a++) {
+            if (u->bmin[a] < bmin[a]) bmin[a] = u->bmin[a];
+            if (u->bmax[a] > bmax[a]) bmax[a] = u->bmax[a];
+            if (u->cen[a]  < cmin[a]) cmin[a] = u->cen[a];
+            if (u->cen[a]  > cmax[a]) cmax[a] = u->cen[a];
+        }
+    }
+
+    /* Zero-stack OP3D_BVH_SKIP node: 1 row, no POP, unlimited tree depth! */
+    bool wrap = (count >= 3 && levels_left > 0 && (*out_count + total_rows + 1) <= max_out);
+    int skip_row = -1;
+    if (wrap) {
+        Prim3D skip_op = {0};
+        skip_op.type = OP3D_UNION;
+        skip_op.op_type = OP3D_BVH_SKIP;
+        skip_op.px = 0.5f * (bmin[0] + bmax[0]);
+        skip_op.py = 0.5f * (bmin[1] + bmax[1]);
+        skip_op.pz = 0.5f * (bmin[2] + bmax[2]);
+        float dx = bmax[0] - bmin[0], dy = bmax[1] - bmin[1], dz = bmax[2] - bmin[2];
+        skip_op.p0 = 0.5f * sqrtf(dx * dx + dy * dy + dz * dz) + 0.04f;
+        skip_row = (*out_count)++;
+        write_gpu_prim3d_row(buf, skip_row, &skip_op, 0.0f, false);
+    }
+
+    if (wrap && count > 4 && levels_left > 1 && (*out_count + total_rows + 4) <= max_out) {
+        float ex = cmax[0] - cmin[0], ey = cmax[1] - cmin[1], ez = cmax[2] - cmin[2];
+        int ax = (ex >= ey && ex >= ez) ? 0 : ((ey >= ez) ? 1 : 2);
+        for (int i = 1; i < count; i++) {
+            BvhUnit key = units[start + i];
+            int j = i - 1;
+            while (j >= 0 && units[start + j].cen[ax] > key.cen[ax]) {
+                units[start + j + 1] = units[start + j];
+                j--;
+            }
+            units[start + j + 1] = key;
+        }
+        int mid = count / 2;
+        emit_bvh_union_units(buf, out_count, max_out, s, units, start, mid, levels_left - 1, orig_r_arr, convex_safe);
+        emit_bvh_union_units(buf, out_count, max_out, s, units, start + mid, count - mid, levels_left - 1, orig_r_arr, convex_safe);
+    } else {
+        for (int k = 0; k < count; k++) {
+            const BvhUnit *u = &units[start + k];
+            emit_prim_slice_raw(buf, out_count, max_out, s, u->src_start, u->src_end, orig_r_arr, convex_safe);
+        }
+    }
+
+    if (wrap && skip_row >= 0) {
+        buf[(size_t)skip_row * GPU_PRIM3D_TEX_W * 4 + 7] = (float)(*out_count - 1);
+    }
+}
+
+static GpuScene3DInfo upload_prims3d(LogoRenderer *r, const SceneIR *s) {
+    GpuScene3DInfo info = {0};
+    info.bmin[0] = info.bmin[1] = info.bmin[2] =  1e9f;
+    info.bmax[0] = info.bmax[1] = info.bmax[2] = -1e9f;
+
     int n = s->prim3d_count;
-    int stride = SCENE_MAX_3D_PRIMS * 4;
-    int has_emissive = 0;
+    if (n > SCENE_MAX_3D_PRIMS) n = SCENE_MAX_3D_PRIMS;
+
+    /* Pass 1: Precompute per-prim bounds, tight scene AABB, convex self-skip safety, and emissive lights */
+    static BvhUnit bvh_scratch[SCENE_MAX_3D_PRIMS];
+    static BvhUnit bvh_compact[SCENE_MAX_3D_PRIMS];
+    static float orig_r_arr[SCENE_MAX_3D_PRIMS];
+    static bool bounded_arr[SCENE_MAX_3D_PRIMS];
+    static bool convex_safe[SCENE_MAX_3D_PRIMS];
+    static float pmin_arr[SCENE_MAX_3D_PRIMS][3];
+    static float pmax_arr[SCENE_MAX_3D_PRIMS][3];
+
+    /* Backward pass: track whether a later CARVE / INTERSECT / SHELL modifies the same scope */
+    bool scope_carved[16] = {false};
+    int bdepth = 0;
+    for (int i = n - 1; i >= 0; i--) {
+        const Prim3D *p = &s->prims3d[i];
+        convex_safe[i] = false;
+        if (p->op_type == OP3D_GROUP_POP) {
+            if (bdepth < 15) { bdepth++; scope_carved[bdepth] = false; }
+        } else if (p->op_type == OP3D_GROUP_PUSH) {
+            if (bdepth > 0) bdepth--;
+        } else if (p->op_type == OP3D_CARVE || p->op_type == OP3D_SMOOTH_CARVE ||
+                   p->op_type == OP3D_INTERSECT || p->op_type == OP3D_SMOOTH_INTERSECT ||
+                   p->op_type == OP3D_SHELL) {
+            scope_carved[bdepth] = true;
+        } else {
+            convex_safe[i] = !scope_carved[bdepth];
+        }
+    }
+
+    bool all_bounded = true;
+    bool any_solid = false;
+    int em_count = 0;
+
     for (int i = 0; i < n; i++) {
         const Prim3D *p = &s->prims3d[i];
-        float *row0  = r->prim3d_buf +  0 * stride + i * 4;
-        float *row1  = r->prim3d_buf +  1 * stride + i * 4;
-        float *row2  = r->prim3d_buf +  2 * stride + i * 4;
-        float *row3  = r->prim3d_buf +  3 * stride + i * 4;
-        float *row4  = r->prim3d_buf +  4 * stride + i * 4;
-        float *row5  = r->prim3d_buf +  5 * stride + i * 4;
-        float *row6  = r->prim3d_buf +  6 * stride + i * 4;
-        float *row7  = r->prim3d_buf +  7 * stride + i * 4;
-        float *row8  = r->prim3d_buf +  8 * stride + i * 4;
-        float *row9  = r->prim3d_buf +  9 * stride + i * 4;
-        float *row10 = r->prim3d_buf + 10 * stride + i * 4;
+        orig_r_arr[i] = 0.0f;
+        bounded_arr[i] = false;
 
-        float sx = (p->scale_x > 0.001f) ? p->scale_x : 1.0f;
-        float sy = (p->scale_y > 0.001f) ? p->scale_y : 1.0f;
-        float sz = (p->scale_z > 0.001f) ? p->scale_z : 1.0f;
-        bool has_dom = (p->op_type < OP3D_GROUP_PUSH) &&
-                       (p->dom_flags > 0.5f || p->rep_radial >= 2.0f ||
-                        p->rep_x > 0.001f || p->rep_y > 0.001f || p->rep_z > 0.001f ||
-                        fabsf(sx - 1.0f) > 1e-3f || fabsf(sy - 1.0f) > 1e-3f || fabsf(sz - 1.0f) > 1e-3f);
-        if (p->op_type < OP3D_GROUP_PUSH && p->op_type != OP3D_CARVE && p->op_type != OP3D_SMOOTH_CARVE) {
-            if (p->mat_type == MAT3D_EMISSIVE || (p->mat_type == MAT3D_SURFACE && p->emissive > 0.4f)) {
-                has_emissive = 1;
+        if (p->op_type >= OP3D_GROUP_PUSH) continue;
+
+        float orad = 0.0f;
+        bool fin = sdf_prim3d_aabb(s, p, pmin_arr[i], pmax_arr[i], &orad);
+        bounded_arr[i] = fin;
+        orig_r_arr[i] = fin ? orad : 0.0f;
+
+        if (p->op_type != OP3D_CARVE && p->op_type != OP3D_SMOOTH_CARVE && p->op_type != OP3D_PAINT) {
+            if (p->type == PRIM3D_PLANE) {
+                if (p->op_type != OP3D_INTERSECT && p->op_type != OP3D_SMOOTH_INTERSECT) {
+                    all_bounded = false;
+                }
+            } else if (!fin) {
+                all_bounded = false;
+            } else {
+                float kpad = (p->op_type == OP3D_SMOOTH_UNION) ? fmaxf(p->smooth_k, 0.0f) : 0.0f;
+                for (int a = 0; a < 3; a++) {
+                    if (pmin_arr[i][a] - kpad < info.bmin[a]) info.bmin[a] = pmin_arr[i][a] - kpad;
+                    if (pmax_arr[i][a] + kpad > info.bmax[a]) info.bmax[a] = pmax_arr[i][a] + kpad;
+                }
+                any_solid = true;
             }
         }
 
-        row0[0]  = (float)p->type; row0[1]  = p->px; row0[2]  = p->py; row0[3]  = p->pz;
-        row1[0]  = p->fx;          row1[1]  = p->fy; row1[2]  = p->fz; row1[3]  = p->p0;
-        row2[0]  = p->ux;          row2[1]  = p->uy; row2[2]  = p->uz; row2[3]  = p->p1;
-        row3[0]  = p->r;           row3[1]  = p->g;  row3[2]  = p->b;  row3[3]  = p->p2;
-        row4[0]  = (float)p->mat_type;
-        row4[1]  = p->mat_param;
-        row4[2]  = p->smooth_k;
-        row4[3]  = (float)(p->op_type + (has_dom ? 16 : 0));
-        row5[0]  = p->round_r;
-        row5[1]  = p->twist_k;
-        row5[2]  = p->bend_k;
-        row5[3]  = p->extra;
-        row6[0]  = p->metallic;
-        row6[1]  = p->tex_slot;
-        row6[2]  = p->tex_scale;
-        row6[3]  = p->emissive;
-        row7[0]  = p->rep_x;
-        row7[1]  = p->rep_y;
-        row7[2]  = p->rep_z;
-        row7[3]  = p->rep_radial;
-        row8[0]  = p->rep_cx;
-        row8[1]  = p->rep_cy;
-        row8[2]  = p->rep_cz;
-        row8[3]  = p->dom_flags;
-        row9[0]  = sx;
-        row9[1]  = sy;
-        row9[2]  = sz;
-        row9[3]  = p->p3;
-        row10[0] = p->radial_r;
-        row10[1] = p->custom_id;
-        row10[2] = p->mat_p0;
-        row10[3] = p->mat_p1;
+        if (p->op_type != OP3D_CARVE && p->op_type != OP3D_SMOOTH_CARVE) {
+            float em_str = (p->mat_type == MAT3D_EMISSIVE)
+                ? fmaxf(p->mat_param, 1.0f)
+                : ((p->mat_type == MAT3D_SURFACE && p->emissive > 0.4f) ? p->emissive : 0.0f);
+            if (em_str > 0.01f && em_count < GPU_MAX_LIGHTS) {
+                int lrow = GPU_LIGHT_ROW_BASE + (em_count >> 3);
+                int lcol = (em_count & 7) * 2;
+                float *lp = r->prim3d_buf + ((size_t)lrow * GPU_PRIM3D_TEX_W + (size_t)lcol) * 4;
+                lp[0] = p->px; lp[1] = p->py; lp[2] = p->pz; lp[3] = em_str;
+                lp[4] = p->r;  lp[5] = p->g;  lp[6] = p->b;  lp[7] = 0.0f;
+                em_count++;
+            }
+        }
     }
-    /* Row 11 stores up to SCENE_MAX_POLY_PTS (1024) 2D profile vertices (2 pts per RGBA texel) */
+
+    if (all_bounded && any_solid) {
+        info.has_bounds = 1;
+        for (int a = 0; a < 3; a++) {
+            info.bmin[a] -= 0.18f;
+            info.bmax[a] += 0.18f;
+        }
+    } else if (n == 0) {
+        info.has_bounds = 1;
+        info.bmin[0] = info.bmin[1] = info.bmin[2] =  1.0f;
+        info.bmax[0] = info.bmax[1] = info.bmax[2] = -1.0f;
+    }
+
+    /* Pass 2: Emit GPU primitive rows with zero-stack CPU BVH clustering over top-level UNION units
+     * (clusters BOTH individual bounded OP3D_UNION primitives AND bounded solid[...] blocks!) */
+    int out_count = 0;
+    int group_depth = 0;
+    int open_push_rows[8];
+    bool open_push_has_bound[8];
+
+    for (int i = 0; i < n && out_count < GPU_MAX_3D_PRIMS; i++) {
+        const Prim3D *p = &s->prims3d[i];
+
+        /* At depth 0, gather maximal contiguous run of bounded UNION units (single prims OR solid blocks) */
+        if (group_depth == 0) {
+            int j = i;
+            int ucount = 0;
+            while (j < n && ucount < SCENE_MAX_3D_PRIMS) {
+                const Prim3D *q = &s->prims3d[j];
+                if (q->op_type == OP3D_UNION && bounded_arr[j]) {
+                    BvhUnit *u = &bvh_scratch[ucount++];
+                    u->src_start = j;
+                    u->src_end = j + 1;
+                    u->origin_r = orig_r_arr[j];
+                    u->convex_self = convex_safe[j];
+                    for (int a = 0; a < 3; a++) {
+                        u->bmin[a] = pmin_arr[j][a];
+                        u->bmax[a] = pmax_arr[j][a];
+                        u->cen[a]  = 0.5f * (pmin_arr[j][a] + pmax_arr[j][a]);
+                    }
+                    float dx = u->bmax[0] - u->bmin[0], dy = u->bmax[1] - u->bmin[1], dz = u->bmax[2] - u->bmin[2];
+                    u->rad = 0.5f * sqrtf(dx * dx + dy * dy + dz * dz);
+                    j++;
+                } else if (q->op_type == OP3D_GROUP_PUSH && q->type == OP3D_UNION && q->p0 > 0.001f) {
+                    int pop_i = (int)(q->p1 + 0.5f);
+                    if (pop_i <= j || pop_i >= n || s->prims3d[pop_i].op_type != OP3D_GROUP_POP) break;
+                    /* Compute tight AABB of this solid block from its inner primitives */
+                    float gmin[3] = { 1e9f,  1e9f,  1e9f};
+                    float gmax[3] = {-1e9f, -1e9f, -1e9f};
+                    bool gany = false;
+                    for (int k = j + 1; k < pop_i; k++) {
+                        if (bounded_arr[k] && s->prims3d[k].op_type != OP3D_CARVE &&
+                            s->prims3d[k].op_type != OP3D_SMOOTH_CARVE && s->prims3d[k].op_type != OP3D_PAINT) {
+                            for (int a = 0; a < 3; a++) {
+                                if (pmin_arr[k][a] < gmin[a]) gmin[a] = pmin_arr[k][a];
+                                if (pmax_arr[k][a] > gmax[a]) gmax[a] = pmax_arr[k][a];
+                            }
+                            gany = true;
+                        }
+                    }
+                    BvhUnit *u = &bvh_scratch[ucount++];
+                    u->src_start = j;
+                    u->src_end = pop_i + 1;
+                    u->origin_r = 0.0f;
+                    u->convex_self = false;
+                    if (gany) {
+                        for (int a = 0; a < 3; a++) {
+                            u->bmin[a] = gmin[a];
+                            u->bmax[a] = gmax[a];
+                            u->cen[a]  = 0.5f * (gmin[a] + gmax[a]);
+                        }
+                        float dx = gmax[0] - gmin[0], dy = gmax[1] - gmin[1], dz = gmax[2] - gmin[2];
+                        u->rad = 0.5f * sqrtf(dx * dx + dy * dy + dz * dz);
+                    } else {
+                        u->bmin[0] = q->px - q->p0; u->bmax[0] = q->px + q->p0;
+                        u->bmin[1] = q->py - q->p0; u->bmax[1] = q->py + q->p0;
+                        u->bmin[2] = q->pz - q->p0; u->bmax[2] = q->pz + q->p0;
+                        u->cen[0] = q->px; u->cen[1] = q->py; u->cen[2] = q->pz;
+                        u->rad = q->p0;
+                    }
+                    j = pop_i + 1;
+                } else {
+                    break;
+                }
+            }
+
+            if (ucount >= 5) {
+                /* Compute overall run radius; keep huge backdrop shapes (e.g. arena floor) first outside the BVH! */
+                float rmin[3] = { 1e9f,  1e9f,  1e9f};
+                float rmax[3] = {-1e9f, -1e9f, -1e9f};
+                for (int k = 0; k < ucount; k++) {
+                    for (int a = 0; a < 3; a++) {
+                        if (bvh_scratch[k].bmin[a] < rmin[a]) rmin[a] = bvh_scratch[k].bmin[a];
+                        if (bvh_scratch[k].bmax[a] > rmax[a]) rmax[a] = bvh_scratch[k].bmax[a];
+                    }
+                }
+                float rdx = rmax[0] - rmin[0], rdy = rmax[1] - rmin[1], rdz = rmax[2] - rmin[2];
+                float run_rad = 0.5f * sqrtf(rdx * rdx + rdy * rdy + rdz * rdz);
+
+                int compact_cnt = 0;
+                int remain_after = n - j;
+                int budget = GPU_MAX_3D_PRIMS - remain_after;
+                for (int k = 0; k < ucount; k++) {
+                    if (bvh_scratch[k].rad > run_rad * 0.55f) {
+                        emit_prim_slice_raw(r->prim3d_buf, &out_count, budget, s,
+                                            bvh_scratch[k].src_start, bvh_scratch[k].src_end,
+                                            orig_r_arr, convex_safe);
+                    } else {
+                        bvh_compact[compact_cnt++] = bvh_scratch[k];
+                    }
+                }
+                if (compact_cnt > 0) {
+                    emit_bvh_union_units(r->prim3d_buf, &out_count, budget, s,
+                                         bvh_compact, 0, compact_cnt, 4, orig_r_arr, convex_safe);
+                }
+                i = j - 1;
+                continue;
+            }
+        }
+
+        if (p->op_type == OP3D_GROUP_PUSH) {
+            int row = out_count++;
+            write_gpu_prim3d_row(r->prim3d_buf, row, p, 0.0f, false);
+            if (group_depth < 8) {
+                open_push_rows[group_depth] = row;
+                open_push_has_bound[group_depth] = (p->p0 > 0.001f);
+            }
+            group_depth++;
+            continue;
+        }
+        if (p->op_type == OP3D_GROUP_POP) {
+            int pop_row = out_count++;
+            write_gpu_prim3d_row(r->prim3d_buf, pop_row, p, 0.0f, false);
+            if (group_depth > 0) {
+                group_depth--;
+                if (group_depth < 8 && open_push_has_bound[group_depth]) {
+                    r->prim3d_buf[(size_t)open_push_rows[group_depth] * GPU_PRIM3D_TEX_W * 4 + 7] = (float)pop_row;
+                }
+            }
+            continue;
+        }
+        if (p->op_type == OP3D_SHELL) {
+            write_gpu_prim3d_row(r->prim3d_buf, out_count++, p, 0.0f, false);
+            continue;
+        }
+
+        write_gpu_prim3d_row(r->prim3d_buf, out_count++, p, orig_r_arr[i], convex_safe[i]);
+    }
+
+    /* Upload ONLY active primitive rows (e.g. 12KB instead of 256KB!) */
+    if (out_count > 0) {
+        UpdateTextureRec(r->prim3d_tex,
+                         (Rectangle){0.0f, 0.0f, (float)GPU_PRIM3D_TEX_W, (float)out_count},
+                         r->prim3d_buf);
+    }
+
+    /* Upload 2D profile vertices into rows GPU_POLY_ROW_BASE.. (32 vec2s per row) */
     int pcnt = s->poly_pt_count;
     if (pcnt > SCENE_MAX_POLY_PTS) pcnt = SCENE_MAX_POLY_PTS;
     if (pcnt > 0) {
-        float *row11 = r->prim3d_buf + 11 * stride;
+        float *poly_base = r->prim3d_buf + (size_t)GPU_POLY_ROW_BASE * GPU_PRIM3D_TEX_W * 4;
         for (int k = 0; k < pcnt; k++) {
-            row11[k * 2 + 0] = s->poly_pts[k * 2 + 0];
-            row11[k * 2 + 1] = s->poly_pts[k * 2 + 1];
+            poly_base[k * 2 + 0] = s->poly_pts[k * 2 + 0];
+            poly_base[k * 2 + 1] = s->poly_pts[k * 2 + 1];
         }
+        int poly_rows = (pcnt + 31) / 32;
+        UpdateTextureRec(r->prim3d_tex,
+                         (Rectangle){0.0f, (float)GPU_POLY_ROW_BASE, (float)GPU_PRIM3D_TEX_W, (float)poly_rows},
+                         poly_base);
     }
-    if (n > 0) UpdateTexture(r->prim3d_tex, r->prim3d_buf);
-    return has_emissive;
+
+    /* Upload compact emissive light table into rows GPU_LIGHT_ROW_BASE.. */
+    if (em_count > 0) {
+        int em_rows = (em_count + 7) / 8;
+        float *light_base = r->prim3d_buf + (size_t)GPU_LIGHT_ROW_BASE * GPU_PRIM3D_TEX_W * 4;
+        UpdateTextureRec(r->prim3d_tex,
+                         (Rectangle){0.0f, (float)GPU_LIGHT_ROW_BASE, (float)GPU_PRIM3D_TEX_W, (float)em_rows},
+                         light_base);
+    }
+
+    info.prim_count = out_count;
+    info.emissive_count = em_count;
+    return info;
 }
 
 void renderer_draw(LogoRenderer *r, const SceneIR *s, int screen_w, int screen_h, double time_sec) {
@@ -666,7 +1033,7 @@ void renderer_draw_to(LogoRenderer *r, const SceneIR *s, int screen_w, int scree
 
     /* ---- Pass 1: Render Scene via Hidden 2D/Retro or 3D SDF Shader ---- */
     if (s->mode == RENDER_MODE_3D) {
-        int has_emissive = upload_prims3d(r, s);
+        GpuScene3DInfo g3d = upload_prims3d(r, s);
         update_mat_atlas(r, s);
         float res[2] = {(float)target_w, (float)target_h};
         int shadows = s->light_shadows ? 1 : 0;
@@ -742,8 +1109,11 @@ void renderer_draw_to(LogoRenderer *r, const SceneIR *s, int screen_w, int scree
         Shader sh3d = ensure_3d_shader(r, s);
         float time_f = (float)time_sec;
         float shadow_texel = (r->shadow_rt.texture.width > 0) ? (1.0f / (float)r->shadow_rt.texture.width) : (1.0f / 1024.0f);
-        SetShaderValue(sh3d, GetShaderLocation(sh3d, "uPrimCount"), &s->prim3d_count, SHADER_UNIFORM_INT);
-        SetShaderValue(sh3d, GetShaderLocation(sh3d, "uHasEmissive"), &has_emissive, SHADER_UNIFORM_INT);
+        SetShaderValue(sh3d, GetShaderLocation(sh3d, "uPrimCount"), &g3d.prim_count, SHADER_UNIFORM_INT);
+        SetShaderValue(sh3d, GetShaderLocation(sh3d, "uEmissiveCount"), &g3d.emissive_count, SHADER_UNIFORM_INT);
+        SetShaderValue(sh3d, GetShaderLocation(sh3d, "uHasBounds"), &g3d.has_bounds, SHADER_UNIFORM_INT);
+        SetShaderValue(sh3d, GetShaderLocation(sh3d, "uBoundsMin"), g3d.bmin, SHADER_UNIFORM_VEC3);
+        SetShaderValue(sh3d, GetShaderLocation(sh3d, "uBoundsMax"), g3d.bmax, SHADER_UNIFORM_VEC3);
         SetShaderValue(sh3d, GetShaderLocation(sh3d, "uResolution"), res, SHADER_UNIFORM_VEC2);
         SetShaderValue(sh3d, GetShaderLocation(sh3d, "uTime"), &time_f, SHADER_UNIFORM_FLOAT);
         SetShaderValue(sh3d, GetShaderLocation(sh3d, "uCamPos"), s->cam_pos, SHADER_UNIFORM_VEC3);
@@ -763,14 +1133,51 @@ void renderer_draw_to(LogoRenderer *r, const SceneIR *s, int screen_w, int scree
         SetShaderValue(sh3d, GetShaderLocation(sh3d, "uFogNear"), &s->fog_near, SHADER_UNIFORM_FLOAT);
         SetShaderValue(sh3d, GetShaderLocation(sh3d, "uFogFar"), &s->fog_far, SHADER_UNIFORM_FLOAT);
 
+        /* Pass 1B: Quarter-Res Conservative Cone Pre-Pass (16x fewer pixels -> seeds full-res t & culls sky!) */
+        bool use_prepass = (target_w >= 320 && g3d.prim_count >= 4);
+        int pre_w = (target_w + 3) / 4;
+        int pre_h = (target_h + 3) / 4;
+        float pre_sz[2] = {(float)pre_w, (float)pre_h};
+        if (use_prepass) {
+            ensure_prepass_rt(r, pre_w, pre_h);
+            int is_pre = 1, no_use = 0;
+            SetShaderValue(sh3d, GetShaderLocation(sh3d, "uPrepass"), &is_pre, SHADER_UNIFORM_INT);
+            SetShaderValue(sh3d, GetShaderLocation(sh3d, "uUsePrepass"), &no_use, SHADER_UNIFORM_INT);
+            SetShaderValue(sh3d, GetShaderLocation(sh3d, "uPrepassSize"), pre_sz, SHADER_UNIFORM_VEC2);
+            BeginTextureMode(r->prepass_rt);
+                BeginShaderMode(sh3d);
+                    int slot_prims = 1;
+                    rlActiveTextureSlot(slot_prims);
+                    rlEnableTexture(r->prim3d_tex.id);
+                    SetShaderValue(sh3d, GetShaderLocation(sh3d, "uPrims"), &slot_prims, SHADER_UNIFORM_INT);
+                    rlActiveTextureSlot(0);
+                    DrawTexturePro(r->white_tex,
+                                   (Rectangle){0, 0, 1, 1},
+                                   (Rectangle){0, 0, (float)pre_w, (float)pre_h},
+                                   (Vector2){0, 0}, 0.0f, WHITE);
+                    rlDrawRenderBatchActive();
+                    rlActiveTextureSlot(slot_prims);
+                    rlDisableTexture();
+                    rlActiveTextureSlot(0);
+                EndShaderMode();
+            EndTextureMode();
+        }
+
+        int is_pre = 0;
+        int do_use = use_prepass ? 1 : 0;
+        SetShaderValue(sh3d, GetShaderLocation(sh3d, "uPrepass"), &is_pre, SHADER_UNIFORM_INT);
+        SetShaderValue(sh3d, GetShaderLocation(sh3d, "uUsePrepass"), &do_use, SHADER_UNIFORM_INT);
+        SetShaderValue(sh3d, GetShaderLocation(sh3d, "uPrepassSize"), pre_sz, SHADER_UNIFORM_VEC2);
+
         BeginTextureMode(r->scene_rt);
             ClearBackground(BLACK);
             rlEnableDepthTest();
             rlEnableDepthMask();
             BeginShaderMode(sh3d);
-                int slot_prims  = 1;
-                int slot_atlas  = 2;
-                int slot_shadow = 3;
+                int slot_prims   = 1;
+                int slot_atlas   = 2;
+                int slot_shadow  = 3;
+                int slot_prepass = 4;
                 rlActiveTextureSlot(slot_prims);
                 rlEnableTexture(r->prim3d_tex.id);
                 SetShaderValue(sh3d, GetShaderLocation(sh3d, "uPrims"), &slot_prims, SHADER_UNIFORM_INT);
@@ -780,12 +1187,17 @@ void renderer_draw_to(LogoRenderer *r, const SceneIR *s, int screen_w, int scree
                 rlActiveTextureSlot(slot_shadow);
                 rlEnableTexture(has_shadow_map ? r->shadow_rt.texture.id : r->white_tex.id);
                 SetShaderValue(sh3d, GetShaderLocation(sh3d, "uShadowMap"), &slot_shadow, SHADER_UNIFORM_INT);
+                rlActiveTextureSlot(slot_prepass);
+                rlEnableTexture(use_prepass ? r->prepass_rt.texture.id : r->white_tex.id);
+                SetShaderValue(sh3d, GetShaderLocation(sh3d, "uPrepassTex"), &slot_prepass, SHADER_UNIFORM_INT);
                 rlActiveTextureSlot(0);
                 DrawTexturePro(r->white_tex,
                                (Rectangle){0, 0, 1, 1},
                                (Rectangle){0, 0, (float)target_w, (float)target_h},
                                (Vector2){0, 0}, 0.0f, WHITE);
                 rlDrawRenderBatchActive();
+                rlActiveTextureSlot(slot_prepass);
+                rlDisableTexture();
                 rlActiveTextureSlot(slot_shadow);
                 rlDisableTexture();
                 rlActiveTextureSlot(slot_atlas);

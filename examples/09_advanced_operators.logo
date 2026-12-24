@@ -167,7 +167,7 @@ on frame(dt)
     yaw (time * 32.0)
     material custom(id: 0, color: #2868c8, p0: 5.5, p1: 0.85)
     domain(scale: [0.95, 1.35, 0.95]) [
-      custom_sdf(id: 1, p0: 1.05, p1: 0.08, round: 0.03)
+      custom_sdf(id: 1, p0: 1.05, p1: 0.08, round: 0.03, bound: 1.25)
     ]
   ]
 

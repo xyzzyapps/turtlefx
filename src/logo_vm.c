@@ -1875,6 +1875,7 @@ static void exec_cmd(LogoVM *vm, Stmt *s) {
             p.p1 = (float)val_as_num(eval_arg_named(vm, a, ac, "p1", 2, make_num(0.0)));
             p.p2 = (float)val_as_num(eval_arg_named(vm, a, ac, "p2", 3, make_num(0.0)));
             p.p3 = (float)val_as_num(eval_arg_named(vm, a, ac, "p3", 4, make_num(0.0)));
+            p.extra = (float)val_as_num(eval_arg_named(vm, a, ac, "bound", -1, make_num(0.0)));
             p.round_r = round_r;
             anchor_hh = p.p0;
         }

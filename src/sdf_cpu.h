@@ -47,6 +47,11 @@ bool  sdf_scene_raycast(const SceneIR *s,
 /* Conservative world-space AABB enclosing all 3D SDF primitives in the scene */
 void  sdf_scene_bounds(const SceneIR *s, float out_min[3], float out_max[3], float padding);
 
+/* Tight world-space AABB & origin-centered bounding radius for a single Prim3D.
+ * Returns false if the primitive is unbounded (plane, custom_sdf, infinite repeat). */
+bool  sdf_prim3d_aabb(const SceneIR *s, const Prim3D *pr,
+                      float out_min[3], float out_max[3], float *out_origin_r);
+
 /* Bounding sphere for Prim3D slice [start, end). Returns false if unbounded (e.g. unioned plane). */
 bool  sdf_group_bounding_sphere(const SceneIR *s, int start, int end,
                                 float *cx, float *cy, float *cz, float *radius);

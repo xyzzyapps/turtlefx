@@ -692,6 +692,189 @@ static float prim3d_bound_radius(const SceneIR *s, const Prim3D *pr) {
     return rad;
 }
 
+bool sdf_prim3d_aabb(const SceneIR *s, const Prim3D *pr,
+                     float out_min[3], float out_max[3], float *out_origin_r) {
+    if (!pr || pr->op_type >= OP3D_GROUP_PUSH) return false;
+    if (pr->type == PRIM3D_PLANE) return false;
+    if (pr->type == PRIM3D_CUSTOM_SDF && pr->extra <= 0.001f) return false;
+    if ((pr->rep_x > 0.001f && pr->rep_cx < 0.5f) ||
+        (pr->rep_y > 0.001f && pr->rep_cy < 0.5f) ||
+        (pr->rep_z > 0.001f && pr->rep_cz < 0.5f)) {
+        return false;
+    }
+
+    float lcx = 0.0f, lcy = 0.0f, lcz = 0.0f;
+    float hx = 0.5f, hy = 0.5f, hz = 0.5f;
+    float rr = fmaxf(pr->round_r, 0.0f);
+
+    switch (pr->type) {
+        case PRIM3D_SPHERE:
+            hx = hy = hz = fmaxf(pr->p0, 0.0f);
+            break;
+        case PRIM3D_CAPSULE:
+            lcz = 0.5f * pr->p0;
+            hx = hy = fmaxf(pr->p1, 0.0f);
+            hz = 0.5f * fabsf(pr->p0) + fmaxf(pr->p1, 0.0f);
+            break;
+        case PRIM3D_BOX:
+        case PRIM3D_WEDGE:
+            hx = fabsf(pr->p0) + rr;
+            hy = fabsf(pr->p1) + rr;
+            hz = fabsf(pr->p2) + rr;
+            break;
+        case PRIM3D_CYLINDER:
+        case PRIM3D_PRISM:
+            hx = hz = fabsf(pr->p0) + rr;
+            hy = fabsf(pr->p1) + rr;
+            break;
+        case PRIM3D_CONE: {
+            float rm = fmaxf(fabsf(pr->p0), fabsf(pr->p2)) + rr;
+            hx = hz = rm;
+            hy = 0.5f * fabsf(pr->p1) + rr;
+            break;
+        }
+        case PRIM3D_TORUS:
+            hx = hz = fabsf(pr->p0) + fabsf(pr->p1);
+            hy = fabsf(pr->p1);
+            break;
+        case PRIM3D_PIPE:
+            hx = hz = fabsf(pr->p0) + rr;
+            hy = fabsf(pr->p2) + rr;
+            break;
+        case PRIM3D_ROUND_CONE: {
+            float rm = fmaxf(fabsf(pr->p1), fabsf(pr->p2));
+            lcz = 0.5f * pr->p0;
+            hx = hy = rm;
+            hz = 0.5f * fabsf(pr->p0) + rm;
+            break;
+        }
+        case PRIM3D_EXTRUDE: {
+            int pstart = (int)(pr->p1 + 0.5f);
+            int pcount = (int)(pr->p2 + 0.5f);
+            float mx = 0.1f, mz = 0.1f;
+            if (s) {
+                for (int k = 0; k < pcount && pstart + k < SCENE_MAX_POLY_PTS; k++) {
+                    float vx = fabsf(s->poly_pts[(pstart + k) * 2 + 0]);
+                    float vz = fabsf(s->poly_pts[(pstart + k) * 2 + 1]);
+                    if (vx > mx) mx = vx;
+                    if (vz > mz) mz = vz;
+                }
+            }
+            hx = mx + rr;
+            hy = fabsf(pr->p0) + rr;
+            hz = mz + rr;
+            break;
+        }
+        case PRIM3D_REVOLVE: {
+            int pstart = (int)(pr->p1 + 0.5f);
+            int pcount = (int)(pr->p2 + 0.5f);
+            float mr = 0.1f, my = 0.1f;
+            if (s) {
+                for (int k = 0; k < pcount && pstart + k < SCENE_MAX_POLY_PTS; k++) {
+                    float vr = fabsf(s->poly_pts[(pstart + k) * 2 + 0] + pr->p0);
+                    float vy = fabsf(s->poly_pts[(pstart + k) * 2 + 1]);
+                    if (vr > mr) mr = vr;
+                    if (vy > my) my = vy;
+                }
+            }
+            hx = hz = mr + rr;
+            hy = my + rr;
+            break;
+        }
+        case PRIM3D_LOFT_SEG: {
+            int sa = (int)(pr->p1 + 0.5f);
+            int sb = (int)(pr->p2 + 0.5f);
+            int cnt = (int)(pr->p3 + 0.5f);
+            float mx = 0.1f, my = 0.1f;
+            if (s) {
+                for (int k = 0; k < cnt; k++) {
+                    if (sa + k < SCENE_MAX_POLY_PTS) {
+                        float vx = fabsf(s->poly_pts[(sa + k) * 2 + 0]);
+                        float vy = fabsf(s->poly_pts[(sa + k) * 2 + 1]);
+                        if (vx > mx) mx = vx;
+                        if (vy > my) my = vy;
+                    }
+                    if (sb + k < SCENE_MAX_POLY_PTS) {
+                        float vx = fabsf(s->poly_pts[(sb + k) * 2 + 0]);
+                        float vy = fabsf(s->poly_pts[(sb + k) * 2 + 1]);
+                        if (vx > mx) mx = vx;
+                        if (vy > my) my = vy;
+                    }
+                }
+            }
+            lcz = 0.5f * pr->p0;
+            hx = mx + rr;
+            hy = my + rr;
+            hz = 0.5f * fabsf(pr->p0) + rr;
+            break;
+        }
+        case PRIM3D_CUSTOM_SDF:
+            hx = hy = hz = pr->extra + rr;
+            break;
+        default:
+            return false;
+    }
+
+    /* Forward domain transforms matching FRAG_SCENE_3D (inverse order of query transform) */
+    float sx = (pr->scale_x > 0.001f) ? pr->scale_x : 1.0f;
+    float sy = (pr->scale_y > 0.001f) ? pr->scale_y : 1.0f;
+    float sz = (pr->scale_z > 0.001f) ? pr->scale_z : 1.0f;
+    lcx *= sx; lcy *= sy; lcz *= sz;
+    hx *= sx;  hy *= sy;  hz *= sz;
+
+    if (fabsf(pr->bend_k) > 0.001f) {
+        float rxy = len2f(fabsf(lcx) + hx, fabsf(lcy) + hy) * 1.15f;
+        lcx = 0.0f; lcy = 0.0f;
+        hx = rxy; hy = rxy;
+    }
+    if (fabsf(pr->twist_k) > 0.001f) {
+        float rxz = len2f(fabsf(lcx) + hx, fabsf(lcz) + hz) * 1.15f;
+        lcx = 0.0f; lcz = 0.0f;
+        hx = rxz; hz = rxz;
+    }
+    if (pr->rep_x > 0.001f && pr->rep_cx >= 1.0f) hx += 0.5f * (pr->rep_cx - 1.0f) * pr->rep_x;
+    if (pr->rep_y > 0.001f && pr->rep_cy >= 1.0f) hy += 0.5f * (pr->rep_cy - 1.0f) * pr->rep_y;
+    if (pr->rep_z > 0.001f && pr->rep_cz >= 1.0f) hz += 0.5f * (pr->rep_cz - 1.0f) * pr->rep_z;
+
+    if (pr->rep_radial >= 2.0f) {
+        float rrad = len2f(fabsf(lcx) + hx + fabsf(pr->radial_r), fabsf(lcz) + hz);
+        lcx = 0.0f; lcz = 0.0f;
+        hx = rrad; hz = rrad;
+    }
+
+    int mf = (int)(pr->dom_flags + 0.5f);
+    if (mf & 1) { hx += fabsf(lcx); lcx = 0.0f; }
+    if (mf & 2) { hy += fabsf(lcy); lcy = 0.0f; }
+    if (mf & 4) { hz += fabsf(lcz); lcz = 0.0f; }
+
+    /* Local orthonormal basis: right = cross(up, fwd), matching FRAG_SCENE_3D */
+    float fx = pr->fx, fy = pr->fy, fz = pr->fz;
+    float ux = pr->ux, uy = pr->uy, uz = pr->uz;
+    float rx = uy * fz - uz * fy;
+    float ry = uz * fx - ux * fz;
+    float rz = ux * fy - uy * fx;
+    if (rx * rx + ry * ry + rz * rz < 1e-6f) {
+        rx = 1.0f; ry = 0.0f; rz = 0.0f;
+        ux = 0.0f; uy = 1.0f; uz = 0.0f;
+        fx = 0.0f; fy = 0.0f; fz = 1.0f;
+    }
+
+    float pad = 0.04f;
+    float wcx = pr->px + rx * lcx + ux * lcy + fx * lcz;
+    float wcy = pr->py + ry * lcx + uy * lcy + fy * lcz;
+    float wcz = pr->pz + rz * lcx + uz * lcy + fz * lcz;
+    float whx = fabsf(rx) * hx + fabsf(ux) * hy + fabsf(fx) * hz + pad;
+    float why = fabsf(ry) * hx + fabsf(uy) * hy + fabsf(fy) * hz + pad;
+    float whz = fabsf(rz) * hx + fabsf(uz) * hy + fabsf(fz) * hz + pad;
+
+    if (out_min) { out_min[0] = wcx - whx; out_min[1] = wcy - why; out_min[2] = wcz - whz; }
+    if (out_max) { out_max[0] = wcx + whx; out_max[1] = wcy + why; out_max[2] = wcz + whz; }
+    if (out_origin_r) {
+        *out_origin_r = len3f(fabsf(lcx) + hx, fabsf(lcy) + hy, fabsf(lcz) + hz) + pad;
+    }
+    return true;
+}
+
 bool sdf_group_bounding_sphere(const SceneIR *s, int start, int end,
                                float *cx, float *cy, float *cz, float *radius) {
     if (!s || start < 0 || end <= start || end > s->prim3d_count) return false;
@@ -711,26 +894,20 @@ bool sdf_group_bounding_sphere(const SceneIR *s, int start, int end,
             if (pr->op_type == OP3D_INTERSECT || pr->op_type == OP3D_SMOOTH_INTERSECT) continue;
             return false;
         }
-        if (pr->type == PRIM3D_CUSTOM_SDF) return false;
-        if ((pr->rep_x > 0.001f && pr->rep_cx < 0.5f) ||
-            (pr->rep_y > 0.001f && pr->rep_cy < 0.5f) ||
-            (pr->rep_z > 0.001f && pr->rep_cz < 0.5f)) {
-            return false; /* Infinite Cartesian repeat cannot be bounded by a finite sphere */
+        float pmin[3], pmax[3];
+        if (!sdf_prim3d_aabb(s, pr, pmin, pmax, NULL)) return false;
+        float kpad = (pr->op_type == OP3D_SMOOTH_UNION) ? fmaxf(pr->smooth_k, 0.0f) : 0.0f;
+        for (int a = 0; a < 3; a++) {
+            if (pmin[a] - kpad < bmin[a]) bmin[a] = pmin[a] - kpad;
+            if (pmax[a] + kpad > bmax[a]) bmax[a] = pmax[a] + kpad;
         }
-        float rad = prim3d_bound_radius(s, pr);
-        if (pr->px - rad < bmin[0]) bmin[0] = pr->px - rad;
-        if (pr->py - rad < bmin[1]) bmin[1] = pr->py - rad;
-        if (pr->pz - rad < bmin[2]) bmin[2] = pr->pz - rad;
-        if (pr->px + rad > bmax[0]) bmax[0] = pr->px + rad;
-        if (pr->py + rad > bmax[1]) bmax[1] = pr->py + rad;
-        if (pr->pz + rad > bmax[2]) bmax[2] = pr->pz + rad;
         any = true;
     }
     if (!any) return false;
     *cx = 0.5f * (bmin[0] + bmax[0]);
     *cy = 0.5f * (bmin[1] + bmax[1]);
     *cz = 0.5f * (bmin[2] + bmax[2]);
-    *radius = 0.5f * len3f(bmax[0] - bmin[0], bmax[1] - bmin[1], bmax[2] - bmin[2]) + 0.08f;
+    *radius = 0.5f * len3f(bmax[0] - bmin[0], bmax[1] - bmin[1], bmax[2] - bmin[2]) + 0.06f;
     return true;
 }
 

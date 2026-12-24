@@ -58,8 +58,8 @@ typedef struct {
     Texture2D white_tex;
 
     /* GPU primitive data textures (RGBA32F, POINT filtered) */
-    Texture2D prim2d_tex;   /* SCENE_MAX_2D_PRIMS x 4 */
-    Texture2D prim3d_tex;   /* SCENE_MAX_3D_PRIMS x 12 (rows 0-10 prims, row 11 poly_pts) */
+    Texture2D prim2d_tex;   /* 4 x SCENE_MAX_2D_PRIMS (1 cache line per 2D prim) */
+    Texture2D prim3d_tex;   /* 16 x 1024 (rows 0-767 prims+BVH, 768-831 poly_pts, 832-895 lights) */
     float *prim2d_buf;
     float *prim3d_buf;
 
@@ -71,6 +71,9 @@ typedef struct {
     RenderTexture2D shadow_rt;
 
     /* Offscreen render targets */
+    RenderTexture2D prepass_rt;
+    int prepass_w, prepass_h;
+
     RenderTexture2D scene_rt;
     int scene_rt_w, scene_rt_h;
 
