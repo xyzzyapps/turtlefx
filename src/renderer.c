@@ -500,7 +500,11 @@ void renderer_init(LogoRenderer *r) {
     SetTextureWrap(r->mat_atlas, TEXTURE_WRAP_CLAMP);
     UnloadImage(atlas_img);
 
+#ifdef __EMSCRIPTEN__
+    r->shadow_rt = LoadRenderTexture(512, 512);
+#else
     r->shadow_rt = LoadRenderTexture(1024, 1024);
+#endif
     SetTextureFilter(r->shadow_rt.texture, TEXTURE_FILTER_POINT);
     SetTextureWrap(r->shadow_rt.texture, TEXTURE_WRAP_CLAMP);
 }
@@ -554,9 +558,10 @@ static void upload_prims2d(LogoRenderer *r, const SceneIR *s) {
     if (n > 0) UpdateTexture(r->prim2d_tex, r->prim2d_buf);
 }
 
-static void upload_prims3d(LogoRenderer *r, const SceneIR *s) {
+static int upload_prims3d(LogoRenderer *r, const SceneIR *s) {
     int n = s->prim3d_count;
     int stride = SCENE_MAX_3D_PRIMS * 4;
+    int has_emissive = 0;
     for (int i = 0; i < n; i++) {
         const Prim3D *p = &s->prims3d[i];
         float *row0  = r->prim3d_buf +  0 * stride + i * 4;
@@ -571,6 +576,19 @@ static void upload_prims3d(LogoRenderer *r, const SceneIR *s) {
         float *row9  = r->prim3d_buf +  9 * stride + i * 4;
         float *row10 = r->prim3d_buf + 10 * stride + i * 4;
 
+        float sx = (p->scale_x > 0.001f) ? p->scale_x : 1.0f;
+        float sy = (p->scale_y > 0.001f) ? p->scale_y : 1.0f;
+        float sz = (p->scale_z > 0.001f) ? p->scale_z : 1.0f;
+        bool has_dom = (p->op_type < OP3D_GROUP_PUSH) &&
+                       (p->dom_flags > 0.5f || p->rep_radial >= 2.0f ||
+                        p->rep_x > 0.001f || p->rep_y > 0.001f || p->rep_z > 0.001f ||
+                        fabsf(sx - 1.0f) > 1e-3f || fabsf(sy - 1.0f) > 1e-3f || fabsf(sz - 1.0f) > 1e-3f);
+        if (p->op_type < OP3D_GROUP_PUSH && p->op_type != OP3D_CARVE && p->op_type != OP3D_SMOOTH_CARVE) {
+            if (p->mat_type == MAT3D_EMISSIVE || (p->mat_type == MAT3D_SURFACE && p->emissive > 0.4f)) {
+                has_emissive = 1;
+            }
+        }
+
         row0[0]  = (float)p->type; row0[1]  = p->px; row0[2]  = p->py; row0[3]  = p->pz;
         row1[0]  = p->fx;          row1[1]  = p->fy; row1[2]  = p->fz; row1[3]  = p->p0;
         row2[0]  = p->ux;          row2[1]  = p->uy; row2[2]  = p->uz; row2[3]  = p->p1;
@@ -578,7 +596,7 @@ static void upload_prims3d(LogoRenderer *r, const SceneIR *s) {
         row4[0]  = (float)p->mat_type;
         row4[1]  = p->mat_param;
         row4[2]  = p->smooth_k;
-        row4[3]  = (float)p->op_type;
+        row4[3]  = (float)(p->op_type + (has_dom ? 16 : 0));
         row5[0]  = p->round_r;
         row5[1]  = p->twist_k;
         row5[2]  = p->bend_k;
@@ -595,9 +613,9 @@ static void upload_prims3d(LogoRenderer *r, const SceneIR *s) {
         row8[1]  = p->rep_cy;
         row8[2]  = p->rep_cz;
         row8[3]  = p->dom_flags;
-        row9[0]  = (p->scale_x > 0.001f) ? p->scale_x : 1.0f;
-        row9[1]  = (p->scale_y > 0.001f) ? p->scale_y : 1.0f;
-        row9[2]  = (p->scale_z > 0.001f) ? p->scale_z : 1.0f;
+        row9[0]  = sx;
+        row9[1]  = sy;
+        row9[2]  = sz;
         row9[3]  = p->p3;
         row10[0] = p->radial_r;
         row10[1] = p->custom_id;
@@ -615,6 +633,7 @@ static void upload_prims3d(LogoRenderer *r, const SceneIR *s) {
         }
     }
     if (n > 0) UpdateTexture(r->prim3d_tex, r->prim3d_buf);
+    return has_emissive;
 }
 
 void renderer_draw(LogoRenderer *r, const SceneIR *s, int screen_w, int screen_h, double time_sec) {
@@ -632,9 +651,14 @@ void renderer_draw_to(LogoRenderer *r, const SceneIR *s, int screen_w, int scree
         target_h = s->retro_h;
         pixel_art = true;
     } else if (s->mode == RENDER_MODE_3D) {
-        /* Crisp 3D raymarching resolution (keeps 60+ FPS smoothly on integrated GPUs) */
+        /* Crisp 3D raymarching resolution (keeps 60+ FPS smoothly on integrated GPUs & WebGL 2.0) */
+#ifdef __EMSCRIPTEN__
+        target_w = (screen_w > 640) ? 640 : screen_w;
+        target_h = (screen_h > 360) ? 360 : screen_h;
+#else
         target_w = (screen_w > 960) ? 960 : screen_w;
         target_h = (screen_h > 540) ? 540 : screen_h;
+#endif
     }
 
     ensure_scene_rt(r, target_w, target_h, pixel_art);
@@ -642,7 +666,7 @@ void renderer_draw_to(LogoRenderer *r, const SceneIR *s, int screen_w, int scree
 
     /* ---- Pass 1: Render Scene via Hidden 2D/Retro or 3D SDF Shader ---- */
     if (s->mode == RENDER_MODE_3D) {
-        upload_prims3d(r, s);
+        int has_emissive = upload_prims3d(r, s);
         update_mat_atlas(r, s);
         float res[2] = {(float)target_w, (float)target_h};
         int shadows = s->light_shadows ? 1 : 0;
@@ -717,7 +741,9 @@ void renderer_draw_to(LogoRenderer *r, const SceneIR *s, int screen_w, int scree
 
         Shader sh3d = ensure_3d_shader(r, s);
         float time_f = (float)time_sec;
+        float shadow_texel = (r->shadow_rt.texture.width > 0) ? (1.0f / (float)r->shadow_rt.texture.width) : (1.0f / 1024.0f);
         SetShaderValue(sh3d, GetShaderLocation(sh3d, "uPrimCount"), &s->prim3d_count, SHADER_UNIFORM_INT);
+        SetShaderValue(sh3d, GetShaderLocation(sh3d, "uHasEmissive"), &has_emissive, SHADER_UNIFORM_INT);
         SetShaderValue(sh3d, GetShaderLocation(sh3d, "uResolution"), res, SHADER_UNIFORM_VEC2);
         SetShaderValue(sh3d, GetShaderLocation(sh3d, "uTime"), &time_f, SHADER_UNIFORM_FLOAT);
         SetShaderValue(sh3d, GetShaderLocation(sh3d, "uCamPos"), s->cam_pos, SHADER_UNIFORM_VEC3);
@@ -726,6 +752,7 @@ void renderer_draw_to(LogoRenderer *r, const SceneIR *s, int screen_w, int scree
         SetShaderValueMatrix(sh3d, GetShaderLocation(sh3d, "uViewProj"), matVP);
         SetShaderValueMatrix(sh3d, GetShaderLocation(sh3d, "uLightVP"), matLightVP);
         SetShaderValue(sh3d, GetShaderLocation(sh3d, "uHasShadowMap"), &has_shadow_map, SHADER_UNIFORM_INT);
+        SetShaderValue(sh3d, GetShaderLocation(sh3d, "uShadowTexel"), &shadow_texel, SHADER_UNIFORM_FLOAT);
         SetShaderValue(sh3d, GetShaderLocation(sh3d, "uSkyTop"), s->sky_top, SHADER_UNIFORM_VEC3);
         SetShaderValue(sh3d, GetShaderLocation(sh3d, "uSkyBot"), s->sky_bot, SHADER_UNIFORM_VEC3);
         SetShaderValue(sh3d, GetShaderLocation(sh3d, "uLightDir"), s->light_dir, SHADER_UNIFORM_VEC3);
@@ -778,6 +805,7 @@ void renderer_draw_to(LogoRenderer *r, const SceneIR *s, int screen_w, int scree
                 SetShaderValue(r->sh_model, GetShaderLocation(r->sh_model, "uCamPos"), s->cam_pos, SHADER_UNIFORM_VEC3);
                 SetShaderValueMatrix(r->sh_model, GetShaderLocation(r->sh_model, "uLightVP"), matLightVP);
                 SetShaderValue(r->sh_model, GetShaderLocation(r->sh_model, "uHasShadowMap"), &has_shadow_map, SHADER_UNIFORM_INT);
+                SetShaderValue(r->sh_model, GetShaderLocation(r->sh_model, "uShadowTexel"), &shadow_texel, SHADER_UNIFORM_FLOAT);
                 SetShaderValue(r->sh_model, GetShaderLocation(r->sh_model, "uShadows"), &shadows, SHADER_UNIFORM_INT);
                 SetShaderValue(r->sh_model, GetShaderLocation(r->sh_model, "uFogEnabled"), &fog_en, SHADER_UNIFORM_INT);
                 SetShaderValue(r->sh_model, GetShaderLocation(r->sh_model, "uFogColor"), s->fog_color, SHADER_UNIFORM_VEC3);

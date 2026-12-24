@@ -69,12 +69,14 @@ static void host_play_sound(const char *path, float volume, float pitch) {
     }
 }
 
+#ifndef __EMSCRIPTEN__
 static void host_unload_sounds(void) {
     for (int i = 0; i < g_sound_count; i++) {
         if (g_sounds[i].loaded) UnloadSound(g_sounds[i].sound);
     }
     g_sound_count = 0;
 }
+#endif
 
 static int map_key_name(const char *name) {
     if (!name) return 0;
@@ -139,10 +141,12 @@ typedef struct {
     char load_err[LOGO_MAX_ERR];
 } ScriptSession;
 
+#ifndef __EMSCRIPTEN__
 static void session_free(ScriptSession *sess) {
     if (sess->prog) { logo_program_free(sess->prog); sess->prog = NULL; }
     if (sess->vm)   { logo_vm_free(sess->vm); free(sess->vm); sess->vm = NULL; }
 }
+#endif
 
 static bool session_load_source(ScriptSession *sess, const char *label, const char *src, LogoHostInput input) {
     if (sess->prog) {
@@ -372,11 +376,13 @@ static void build_debug_scene_slice(const SceneIR *full, SceneIR *out, double st
         out->prims2d[out->prim2d_count++] = p;
     }
 
+    int open_groups_3d = 0;
     for (int i = 0; i < full->prim3d_count; i++) {
         Prim3D p = full->prims3d[i];
         if (p.draw_seq > active_seq) continue;
         bool is_ctrl = (p.op_type == OP3D_GROUP_PUSH || p.op_type == OP3D_GROUP_POP || p.op_type == OP3D_SHELL);
-        if (p.op_type == OP3D_GROUP_PUSH) p.p0 = 0.0f; /* Disable index jump while slicing */
+        if (p.op_type == OP3D_GROUP_PUSH) { p.p0 = 0.0f; open_groups_3d++; } /* Disable index jump while slicing */
+        else if (p.op_type == OP3D_GROUP_POP && open_groups_3d > 0) open_groups_3d--;
         if (!is_ctrl && p.draw_seq == active_seq) {
             cur->valid = true;
             cur->is_3d = true;
@@ -441,6 +447,13 @@ static void build_debug_scene_slice(const SceneIR *full, SceneIR *out, double st
             }
         }
         out->prims3d[out->prim3d_count++] = p;
+    }
+    while (open_groups_3d > 0 && out->prim3d_count < SCENE_MAX_3D_PRIMS) {
+        Prim3D pop_op = {0};
+        pop_op.type = OP3D_UNION;
+        pop_op.op_type = OP3D_GROUP_POP;
+        out->prims3d[out->prim3d_count++] = pop_op;
+        open_groups_3d--;
     }
 
     for (int i = 0; i < full->model_count; i++) {
