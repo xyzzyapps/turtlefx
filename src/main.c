@@ -1633,14 +1633,16 @@ typedef struct {
 } AppState;
 
 static AppState g_app;
+static int g_pending_example = -1;
+static int g_pending_debug = -1;
 
 WASM_EXPORT void wasm_set_input_enabled(int enabled) {
     g_input_enabled = (enabled != 0);
 }
 
 WASM_EXPORT void wasm_load_example(int idx) {
-    if (!g_app.initialized) return;
     if (idx < 0 || idx >= NUM_EXAMPLES) return;
+    if (!g_app.initialized) { g_pending_example = idx; return; }
     g_app.input.view_w = GetScreenWidth();
     g_app.input.view_h = GetScreenHeight();
     session_load(&g_app.sess, BUILTIN_EXAMPLES[idx], g_app.input);
@@ -1658,7 +1660,7 @@ WASM_EXPORT void wasm_run_code(const char *code) {
 }
 
 WASM_EXPORT void wasm_set_debug(int enabled) {
-    if (!g_app.initialized) return;
+    if (!g_app.initialized) { g_pending_debug = (enabled != 0) ? 1 : 0; return; }
     g_app.dbg.enabled = (enabled != 0);
     if (g_app.dbg.enabled) {
         g_app.dbg.paused = false;
@@ -1880,7 +1882,10 @@ int main(int argc, char **argv) {
     bool start_debug = false;
     double initial_sim_scale = 0.15;
 #ifdef __EMSCRIPTEN__
-    const char *initial_script = BUILTIN_EXAMPLES[6];
+    const char *initial_script = (g_pending_example >= 0 && g_pending_example < NUM_EXAMPLES)
+        ? BUILTIN_EXAMPLES[g_pending_example]
+        : BUILTIN_EXAMPLES[6];
+    if (g_pending_debug >= 0) start_debug = (g_pending_debug != 0);
 #else
     const char *initial_script = BUILTIN_EXAMPLES[0];
 #endif
