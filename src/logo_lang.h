@@ -35,8 +35,50 @@
 #define LOGO_MAX_LOFT_SECTIONS 24
 #define SCENE_MAX_SPRITES      128
 #define SCENE_MAX_MODELS       64
+#define SCENE_MAX_TEXTS        128
+#define LOGO_MAX_BUFFERS       8
+#define MESH_BVH_MAX_NODES     31
 #define SCENE_MAX_DEBUG_MSGS   32
 #define SCENE_MAX_DEBUG_PROBES 32
+
+/* Parse-time interned IDs for O(1) VM dispatch */
+typedef enum {
+    BVAR_NONE = 0,
+    BVAR_TIME, BVAR_DT, BVAR_PI, BVAR_WIDTH, BVAR_HEIGHT,
+    BVAR_TRUE, BVAR_FALSE,
+    BVAR_X, BVAR_Y, BVAR_Z, BVAR_HEADING, BVAR_SELF
+} BuiltinVarId;
+
+typedef enum {
+    BFN_NONE = 0,
+    BFN_SIN, BFN_COS, BFN_TAN, BFN_ASIN, BFN_ACOS, BFN_ATAN,
+    BFN_ATAN2, BFN_DATAN2, BFN_DSIN, BFN_DCOS, BFN_RAD, BFN_DEG,
+    BFN_ABS, BFN_SIGN, BFN_ROUND, BFN_MOD, BFN_SQRT, BFN_FLOOR, BFN_CEIL, BFN_FRACT,
+    BFN_MIN, BFN_MAX, BFN_CLAMP, BFN_SMOOTHSTEP, BFN_POW, BFN_LERP,
+    BFN_HSL, BFN_RGB,
+    BFN_LEN, BFN_STR, BFN_FMT,
+    BFN_VDOT, BFN_VCROSS, BFN_VNORM, BFN_VLEN,
+    BFN_NOISE, BFN_FBM,
+    BFN_KEY, BFN_KEY_PRESSED,
+    BFN_MOUSE_X, BFN_MOUSE_Y, BFN_MOUSE_POS, BFN_MOUSE_RAW,
+    BFN_MOUSE_WHEEL, BFN_MOUSE_DOWN, BFN_MOUSE_PRESSED, BFN_MOUSE_RAY, BFN_CAM_POS,
+    BFN_RAND, BFN_FIND_NEAREST, BFN_COUNT_ACTORS, BFN_DISTANCE,
+    BFN_ACTOR_X, BFN_ACTOR_Y, BFN_ACTOR_Z,
+    BFN_SCENE_DIST, BFN_SCENE_NORMAL, BFN_SCENE_HIT,
+    BFN_RAYCAST, BFN_RAYCAST_HIT, BFN_MESH_RAYCAST
+} BuiltinFnId;
+
+typedef enum {
+    BCMD_NONE = 0,
+    BCMD_FD, BCMD_BK, BCMD_RT, BCMD_LT, BCMD_PITCH, BCMD_DOWN, BCMD_ROLL,
+    BCMD_PU, BCMD_PD, BCMD_HOME, BCMD_LOOK_AT, BCMD_PT, BCMD_ANCHOR,
+    BCMD_ALIGN_UP, BCMD_ORIENT,
+    BCMD_COLOR, BCMD_PEN_WIDTH, BCMD_GLOW, BCMD_BLEND, BCMD_MATERIAL,
+    BCMD_DOT, BCMD_RECT, BCMD_TEXT, BCMD_SPRITE, BCMD_MODEL, BCMD_PRIM3D,
+    BCMD_MODE, BCMD_PALETTE, BCMD_FX, BCMD_SDF_SHADER, BCMD_MAT_SHADER,
+    BCMD_PLAY, BCMD_SYNTH, BCMD_CLEAR, BCMD_SKY, BCMD_LIGHT, BCMD_CAMERA,
+    BCMD_EXPORT_MESH
+} BuiltinCmdId;
 
 /* ----------------------------------------------------------------------------
  *  Rendering Modes, Palettes, Primitives, FX
@@ -120,13 +162,22 @@ typedef struct {
     int type;       /* Prim2DType */
     float x0, y0;
     float x1, y1;
-    float x2, y2;   /* Triangle 3rd vertex, or rect (halfW, halfH) */
+    float x2, y2;   /* Triangle 3rd vertex, rect (halfW, halfH), or GROUP_PUSH jumpEnd */
     float radius;   /* Segment half-width, circle radius, or rect angle (rad) */
+    float round_r;  /* Rounded rect corner bevel radius */
     float r, g, b, a;
     float glow;
     int blend;      /* BlendModeKind */
     float smooth_k; /* 2D CSG smooth/paint blend radius */
-    int op_type;    /* Op3DType (0=normal/union, 1..9=2D CSG ops & group push/pop) */
+    int op_type;    /* Op3DType (0=normal/union, 1..10=2D CSG ops & group push/pop) */
+    /* General 2D domain(...) coordinate-space operator fields */
+    float rep_x, rep_y;
+    float rep_cx, rep_cy;
+    float rep_radial;
+    float radial_r;
+    int dom_flags;  /* bit0=mirror X, bit1=mirror Y, bit3=flip handedness */
+    float scale_x, scale_y;
+    int tag;        /* User-defined collision/query bitmask (default 1, 0=skip) */
     int draw_seq;   /* Monotonic turtle draw order within frame (for -debug) */
     int actor_id;   /* 0 = world/top-level, >0 = ActorInstance.handle */
     char actor_name[24];
@@ -189,10 +240,32 @@ typedef struct {
     float scale;
     float r, g, b, a;
     bool wireframe;
+    bool mirror_x;
     int draw_seq;   /* Monotonic turtle draw order within frame (for -debug) */
     int actor_id;
     char actor_name[24];
 } PrimModel;
+
+typedef struct {
+    char text[128];
+    float x, y, z;
+    float size;
+    float r, g, b, a;
+    int align;          /* 0 = left, 1 = center, 2 = right */
+    bool screen_space;  /* true = HUD pixel coords; false = world/turtle coords */
+    int draw_seq;
+    int actor_id;
+    char actor_name[24];
+} PrimText;
+
+typedef struct {
+    float bmin[3];
+    float bmax[3];
+    int left;       /* -1 for leaf */
+    int right;      /* -1 for leaf */
+    int tri_start;
+    int tri_count;
+} MeshBvhNode;
 
 typedef struct {
     char path[256];
@@ -206,15 +279,36 @@ typedef struct {
     float *positions;       /* 3 floats per vertex */
     float *normals;         /* 3 floats per vertex */
     unsigned char *colors;  /* 4 bytes RGBA per vertex */
-    int *indices;           /* 3 ints per triangle */
+    int *indices;           /* 3 ints per triangle (reordered in-place for BVH leaves) */
     int vert_count;
     int tri_count;
+    float bmin[3];
+    float bmax[3];
+    MeshBvhNode bvh_nodes[MESH_BVH_MAX_NODES];
+    int bvh_node_count;
 } BakedMeshAsset;
 
 typedef struct {
     BakedMeshAsset items[LOGO_MAX_BAKED_MESHES];
     int count;
 } BakedMeshBank;
+
+typedef struct SceneIR SceneIR;
+
+typedef struct {
+    char name[64];
+    int width;
+    int height;
+    bool clear;
+    bool rendered_this_frame;
+    uint32_t version;
+    SceneIR *scene;
+} BufferPass;
+
+typedef struct {
+    BufferPass items[LOGO_MAX_BUFFERS];
+    int count;
+} BufferBank;
 
 typedef struct {
     int kind; /* 0 = raycast, 1 = scene_hit point probe, 2 = mesh_raycast */
@@ -236,17 +330,25 @@ typedef struct {
     bool is_broadcast;
 } DebugMsgEvent;
 
-typedef struct {
+struct SceneIR {
     RenderMode mode;
     int retro_w, retro_h;
     bool retro_fx_enabled;
     bool retro_dither;
     PaletteKind palette;
+    float res_scale;        /* 0.0 = default; >0 = 3D/2D resolution scale factor */
+    int custom_res_w, custom_res_h;
 
     float clear_r, clear_g, clear_b;
     float sky_top[3];
     float sky_bot[3];
     bool sky_gradient;
+
+    /* 2D / Retro Camera */
+    float cam2d_x, cam2d_y;
+    float cam2d_zoom;
+    float cam2d_rot;        /* degrees */
+    bool cam2d_has_pos;
 
     /* Post-FX */
     bool crt_enabled;
@@ -268,11 +370,17 @@ typedef struct {
     bool custom_shader_enabled;
     char custom_shader_path[256];
     const char *custom_shader_code;
+    char custom_shader_tex[64]; /* Optional named buffer bound to uChannel1 */
     float custom_params[4];
 
     /* Optional inline GLSL hooks spliced into 3D raymarcher (`sdf_shader` & `material_shader`) */
     const char *sdf_shader_code;
     const char *mat_shader_code;
+
+    /* Optional CPU custom SDF callback (`to user_sdf(x, y, z, p0, p1, p2, p3, id)`) */
+    float (*eval_custom_sdf)(void *ud, float x, float y, float z,
+                             float p0, float p1, float p2, float p3, int id);
+    void *custom_sdf_ud;
 
     /* 3D Camera & Light */
     float cam_pos[3];
@@ -297,12 +405,16 @@ typedef struct {
     int mat_texture_count;
 
     const BakedMeshBank *baked_meshes; /* Owned by LogoVM */
+    const BufferBank *buffers;         /* Owned by LogoVM */
 
     PrimSprite sprites[SCENE_MAX_SPRITES];
     int sprite_count;
 
     PrimModel models[SCENE_MAX_MODELS];
     int model_count;
+
+    PrimText texts[SCENE_MAX_TEXTS];
+    int text_count;
 
     int total_draw_ops; /* Total ordered draw commands emitted this frame */
 
@@ -313,7 +425,7 @@ typedef struct {
     int debug_msg_count;
     DebugProbeEvent debug_probes[SCENE_MAX_DEBUG_PROBES];
     int debug_probe_count;
-} SceneIR;
+};
 
 /* ----------------------------------------------------------------------------
  *  Runtime Values
@@ -377,7 +489,10 @@ struct Expr {
             char small[64];
             char *heap; /* non-NULL for multiline """...""" strings */
         } str;
-        char ident[LOGO_MAX_IDENT];
+        struct {
+            char ident[LOGO_MAX_IDENT];
+            int bvar_id; /* BuiltinVarId */
+        } ident_ex;
         struct {
             Expr **items;
             int count;
@@ -397,6 +512,7 @@ struct Expr {
         } binary;
         struct {
             char name[LOGO_MAX_IDENT];
+            int fn_id;   /* BuiltinFnId */
             CallArg *args;
             int arg_count;
         } call;
@@ -498,6 +614,7 @@ struct Stmt {
         } send_stmt;
         struct {
             char name[LOGO_MAX_IDENT];
+            int cmd_id;  /* BuiltinCmdId */
             CallArg *args;
             int arg_count;
         } cmd_stmt;
@@ -507,6 +624,7 @@ struct Stmt {
             int arg_count;
             StmtList body;
         } block_cmd_stmt;
+        Expr *ret_expr;  /* Optional return value for STMT_STOP / `return expr` */
     } as;
 };
 
@@ -523,9 +641,13 @@ typedef struct {
 typedef struct {
     bool (*is_key_down)(const char *key_name);
     bool (*is_key_pressed)(const char *key_name);
+    bool (*is_mouse_down)(int button);
+    bool (*is_mouse_pressed)(int button);
     void (*play_sound)(const char *path, float volume, float pitch);
+    void (*play_synth)(int wave, float freq, float slide, float dur, float vol, float duty);
     float mouse_x;
     float mouse_y;
+    float mouse_wheel;
     int view_w;
     int view_h;
 } LogoHostInput;
@@ -627,6 +749,16 @@ typedef struct {
     int frame_base[LOGO_MAX_STACK];
     int call_depth;
     bool stopping;
+    LogoVal return_val;
+    Stmt *user_sdf_proc;
+
+    /* Zero-malloc scratch buffers & per-frame string arena */
+    ActorMessage msg_batch[LOGO_MAX_MESSAGES];
+    SceneIR *scratch_scene;
+    bool scratch_in_use;
+    BufferBank buffers;
+    char str_arena[8192];
+    int str_arena_pos;
 
     /* Turtle state + stack */
     TurtleState turtle;

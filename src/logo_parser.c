@@ -204,14 +204,36 @@ static Token lex_next(Parser *p) {
         }
 
         p->pos++;
-        size_t out = 0;
+        size_t cap = 64, out = 0;
+        char *hbuf = (char *)malloc(cap);
         while (p->src[p->pos] && p->src[p->pos] != '"' && p->src[p->pos] != '\n') {
-            if (out + 1 < sizeof(t.text)) t.text[out++] = p->src[p->pos];
-            p->pos++;
+            char ch = p->src[p->pos++];
+            if (ch == '\\' && p->src[p->pos]) {
+                char esc = p->src[p->pos++];
+                switch (esc) {
+                    case 'n':  ch = '\n'; break;
+                    case 't':  ch = '\t'; break;
+                    case 'r':  ch = '\r'; break;
+                    case '"':  ch = '"';  break;
+                    case '\\': ch = '\\'; break;
+                    default:   ch = esc;  break;
+                }
+            }
+            if (out + 2 >= cap) {
+                cap *= 2;
+                hbuf = (char *)realloc(hbuf, cap);
+            }
+            hbuf[out++] = ch;
         }
         if (p->src[p->pos] == '"') p->pos++;
         else parser_error(p, t.line, "Unterminated string literal");
-        t.text[out] = '\0';
+        hbuf[out] = '\0';
+        snprintf(t.text, sizeof(t.text), "%s", hbuf);
+        if (out >= sizeof(t.text) - 1) {
+            t.long_str = hbuf;
+        } else {
+            free(hbuf);
+        }
         t.kind = TOK_STR;
         return t;
     }
@@ -371,6 +393,134 @@ static void expr_free(Expr *e) {
     free(e);
 }
 
+static int resolve_builtin_var_id(const char *id) {
+    if (strcmp(id, "time") == 0)    return BVAR_TIME;
+    if (strcmp(id, "dt") == 0)      return BVAR_DT;
+    if (strcmp(id, "pi") == 0)      return BVAR_PI;
+    if (strcmp(id, "width") == 0)   return BVAR_WIDTH;
+    if (strcmp(id, "height") == 0)  return BVAR_HEIGHT;
+    if (strcmp(id, "true") == 0 || strcmp(id, "on") == 0)    return BVAR_TRUE;
+    if (strcmp(id, "false") == 0 || strcmp(id, "off") == 0)  return BVAR_FALSE;
+    if (strcmp(id, "x") == 0)       return BVAR_X;
+    if (strcmp(id, "y") == 0)       return BVAR_Y;
+    if (strcmp(id, "z") == 0)       return BVAR_Z;
+    if (strcmp(id, "heading") == 0) return BVAR_HEADING;
+    if (strcmp(id, "self") == 0)    return BVAR_SELF;
+    return BVAR_NONE;
+}
+
+static int resolve_builtin_fn_id(const char *fn) {
+    if (strcmp(fn, "sin") == 0)            return BFN_SIN;
+    if (strcmp(fn, "cos") == 0)            return BFN_COS;
+    if (strcmp(fn, "tan") == 0)            return BFN_TAN;
+    if (strcmp(fn, "asin") == 0)           return BFN_ASIN;
+    if (strcmp(fn, "acos") == 0)           return BFN_ACOS;
+    if (strcmp(fn, "atan") == 0)           return BFN_ATAN;
+    if (strcmp(fn, "atan2") == 0)          return BFN_ATAN2;
+    if (strcmp(fn, "datan2") == 0)         return BFN_DATAN2;
+    if (strcmp(fn, "dsin") == 0)           return BFN_DSIN;
+    if (strcmp(fn, "dcos") == 0)           return BFN_DCOS;
+    if (strcmp(fn, "rad") == 0)            return BFN_RAD;
+    if (strcmp(fn, "deg") == 0)            return BFN_DEG;
+    if (strcmp(fn, "abs") == 0)            return BFN_ABS;
+    if (strcmp(fn, "sign") == 0)           return BFN_SIGN;
+    if (strcmp(fn, "round") == 0)          return BFN_ROUND;
+    if (strcmp(fn, "mod") == 0)            return BFN_MOD;
+    if (strcmp(fn, "sqrt") == 0)           return BFN_SQRT;
+    if (strcmp(fn, "floor") == 0)          return BFN_FLOOR;
+    if (strcmp(fn, "ceil") == 0)           return BFN_CEIL;
+    if (strcmp(fn, "fract") == 0)          return BFN_FRACT;
+    if (strcmp(fn, "min") == 0)            return BFN_MIN;
+    if (strcmp(fn, "max") == 0)            return BFN_MAX;
+    if (strcmp(fn, "clamp") == 0)          return BFN_CLAMP;
+    if (strcmp(fn, "smoothstep") == 0)     return BFN_SMOOTHSTEP;
+    if (strcmp(fn, "pow") == 0)            return BFN_POW;
+    if (strcmp(fn, "lerp") == 0 || strcmp(fn, "mix") == 0) return BFN_LERP;
+    if (strcmp(fn, "hsl") == 0)            return BFN_HSL;
+    if (strcmp(fn, "rgb") == 0)            return BFN_RGB;
+    if (strcmp(fn, "len") == 0)            return BFN_LEN;
+    if (strcmp(fn, "str") == 0)            return BFN_STR;
+    if (strcmp(fn, "fmt") == 0)            return BFN_FMT;
+    if (strcmp(fn, "vdot") == 0 || strcmp(fn, "dot") == 0) return BFN_VDOT;
+    if (strcmp(fn, "vcross") == 0 || strcmp(fn, "cross") == 0) return BFN_VCROSS;
+    if (strcmp(fn, "vnorm") == 0 || strcmp(fn, "normalize") == 0) return BFN_VNORM;
+    if (strcmp(fn, "vlen") == 0 || strcmp(fn, "length") == 0) return BFN_VLEN;
+    if (strcmp(fn, "noise") == 0)          return BFN_NOISE;
+    if (strcmp(fn, "fbm") == 0)            return BFN_FBM;
+    if (strcmp(fn, "key") == 0 || strcmp(fn, "key_down") == 0) return BFN_KEY;
+    if (strcmp(fn, "key_pressed") == 0)    return BFN_KEY_PRESSED;
+    if (strcmp(fn, "mouse_x") == 0)        return BFN_MOUSE_X;
+    if (strcmp(fn, "mouse_y") == 0)        return BFN_MOUSE_Y;
+    if (strcmp(fn, "mouse_pos") == 0)      return BFN_MOUSE_POS;
+    if (strcmp(fn, "mouse_raw") == 0)      return BFN_MOUSE_RAW;
+    if (strcmp(fn, "mouse_wheel") == 0)    return BFN_MOUSE_WHEEL;
+    if (strcmp(fn, "mouse_down") == 0)     return BFN_MOUSE_DOWN;
+    if (strcmp(fn, "mouse_pressed") == 0)  return BFN_MOUSE_PRESSED;
+    if (strcmp(fn, "mouse_ray") == 0)      return BFN_MOUSE_RAY;
+    if (strcmp(fn, "cam_pos") == 0)        return BFN_CAM_POS;
+    if (strcmp(fn, "rand") == 0)           return BFN_RAND;
+    if (strcmp(fn, "find_nearest") == 0)   return BFN_FIND_NEAREST;
+    if (strcmp(fn, "count_actors") == 0 || strcmp(fn, "actor_count") == 0) return BFN_COUNT_ACTORS;
+    if (strcmp(fn, "distance") == 0)       return BFN_DISTANCE;
+    if (strcmp(fn, "actor_x") == 0)        return BFN_ACTOR_X;
+    if (strcmp(fn, "actor_y") == 0)        return BFN_ACTOR_Y;
+    if (strcmp(fn, "actor_z") == 0)        return BFN_ACTOR_Z;
+    if (strcmp(fn, "scene_dist") == 0)     return BFN_SCENE_DIST;
+    if (strcmp(fn, "scene_normal") == 0)   return BFN_SCENE_NORMAL;
+    if (strcmp(fn, "scene_hit") == 0)      return BFN_SCENE_HIT;
+    if (strcmp(fn, "raycast") == 0)        return BFN_RAYCAST;
+    if (strcmp(fn, "raycast_hit") == 0)    return BFN_RAYCAST_HIT;
+    if (strcmp(fn, "mesh_raycast") == 0)   return BFN_MESH_RAYCAST;
+    return BFN_NONE;
+}
+
+static int resolve_builtin_cmd_id(const char *cmd) {
+    if (strcmp(cmd, "fd") == 0 || strcmp(cmd, "forward") == 0) return BCMD_FD;
+    if (strcmp(cmd, "bk") == 0 || strcmp(cmd, "back") == 0)    return BCMD_BK;
+    if (strcmp(cmd, "rt") == 0 || strcmp(cmd, "right") == 0 || strcmp(cmd, "yaw") == 0) return BCMD_RT;
+    if (strcmp(cmd, "lt") == 0 || strcmp(cmd, "left") == 0)    return BCMD_LT;
+    if (strcmp(cmd, "pitch") == 0 || strcmp(cmd, "up") == 0)   return BCMD_PITCH;
+    if (strcmp(cmd, "down") == 0)   return BCMD_DOWN;
+    if (strcmp(cmd, "roll") == 0)   return BCMD_ROLL;
+    if (strcmp(cmd, "pu") == 0 || strcmp(cmd, "penup") == 0)   return BCMD_PU;
+    if (strcmp(cmd, "pd") == 0 || strcmp(cmd, "pendown") == 0) return BCMD_PD;
+    if (strcmp(cmd, "home") == 0)   return BCMD_HOME;
+    if (strcmp(cmd, "look_at") == 0) return BCMD_LOOK_AT;
+    if (strcmp(cmd, "pt") == 0 || strcmp(cmd, "point") == 0)   return BCMD_PT;
+    if (strcmp(cmd, "anchor") == 0) return BCMD_ANCHOR;
+    if (strcmp(cmd, "align_up") == 0) return BCMD_ALIGN_UP;
+    if (strcmp(cmd, "orient") == 0) return BCMD_ORIENT;
+    if (strcmp(cmd, "color") == 0)  return BCMD_COLOR;
+    if (strcmp(cmd, "pen_width") == 0 || strcmp(cmd, "pw") == 0) return BCMD_PEN_WIDTH;
+    if (strcmp(cmd, "glow") == 0)   return BCMD_GLOW;
+    if (strcmp(cmd, "blend") == 0)  return BCMD_BLEND;
+    if (strcmp(cmd, "material") == 0) return BCMD_MATERIAL;
+    if (strcmp(cmd, "dot") == 0 || strcmp(cmd, "circle") == 0) return BCMD_DOT;
+    if (strcmp(cmd, "rect") == 0)   return BCMD_RECT;
+    if (strcmp(cmd, "text") == 0 || strcmp(cmd, "label") == 0) return BCMD_TEXT;
+    if (strcmp(cmd, "sprite") == 0 || strcmp(cmd, "billboard") == 0) return BCMD_SPRITE;
+    if (strcmp(cmd, "model") == 0)  return BCMD_MODEL;
+    if (strcmp(cmd, "sphere") == 0 || strcmp(cmd, "capsule") == 0 || strcmp(cmd, "box") == 0 ||
+        strcmp(cmd, "cylinder") == 0 || strcmp(cmd, "cone") == 0 || strcmp(cmd, "torus") == 0 ||
+        strcmp(cmd, "pipe") == 0 || strcmp(cmd, "wedge") == 0 || strcmp(cmd, "prism") == 0 ||
+        strcmp(cmd, "round_cone") == 0 || strcmp(cmd, "plane") == 0 || strcmp(cmd, "custom_sdf") == 0) {
+        return BCMD_PRIM3D;
+    }
+    if (strcmp(cmd, "mode") == 0)   return BCMD_MODE;
+    if (strcmp(cmd, "palette") == 0) return BCMD_PALETTE;
+    if (strcmp(cmd, "fx") == 0)     return BCMD_FX;
+    if (strcmp(cmd, "sdf_shader") == 0) return BCMD_SDF_SHADER;
+    if (strcmp(cmd, "material_shader") == 0) return BCMD_MAT_SHADER;
+    if (strcmp(cmd, "play") == 0)   return BCMD_PLAY;
+    if (strcmp(cmd, "synth") == 0 || strcmp(cmd, "tone") == 0) return BCMD_SYNTH;
+    if (strcmp(cmd, "clear") == 0)  return BCMD_CLEAR;
+    if (strcmp(cmd, "sky") == 0)    return BCMD_SKY;
+    if (strcmp(cmd, "light") == 0)  return BCMD_LIGHT;
+    if (strcmp(cmd, "camera") == 0) return BCMD_CAMERA;
+    if (strcmp(cmd, "export_mesh") == 0) return BCMD_EXPORT_MESH;
+    return BCMD_NONE;
+}
+
 static void stmt_list_free(StmtList *list);
 
 static void stmt_free(Stmt *s) {
@@ -420,6 +570,9 @@ static void stmt_free(Stmt *s) {
             expr_free(s->as.send_stmt.target);
             for (int i = 0; i < s->as.send_stmt.arg_count; i++) expr_free(s->as.send_stmt.args[i].value);
             free(s->as.send_stmt.args);
+            break;
+        case STMT_STOP:
+            expr_free(s->as.ret_expr);
             break;
         case STMT_CMD:
             for (int i = 0; i < s->as.cmd_stmt.arg_count; i++) expr_free(s->as.cmd_stmt.args[i].value);
@@ -530,6 +683,7 @@ static Expr *parse_primary(Parser *p) {
             advance(p);
             Expr *e = new_expr(EXPR_CALL, t.line);
             str_copy_lower(e->as.call.name, sizeof(e->as.call.name), t.text);
+            e->as.call.fn_id = resolve_builtin_fn_id(e->as.call.name);
             parse_call_args(p, &e->as.call.args, &e->as.call.arg_count);
             return e;
         }
@@ -545,7 +699,8 @@ static Expr *parse_primary(Parser *p) {
             return e;
         }
         Expr *e = new_expr(EXPR_IDENT, t.line);
-        str_copy_lower(e->as.ident, sizeof(e->as.ident), t.text);
+        str_copy_lower(e->as.ident_ex.ident, sizeof(e->as.ident_ex.ident), t.text);
+        e->as.ident_ex.bvar_id = resolve_builtin_var_id(e->as.ident_ex.ident);
         return e;
     }
     if (t.kind == TOK_LPAREN) {
@@ -756,7 +911,8 @@ static bool is_block_cmd(const char *name) {
            str_eq_ci(name, "extrude") || str_eq_ci(name, "revolve") ||
            str_eq_ci(name, "tag") || str_eq_ci(name, "paint") ||
            str_eq_ci(name, "mesh") || str_eq_ci(name, "domain") ||
-           str_eq_ci(name, "loft") || str_eq_ci(name, "section");
+           str_eq_ci(name, "loft") || str_eq_ci(name, "section") ||
+           str_eq_ci(name, "buffer");
 }
 
 /* Bare-command arity (allows chaining multiple commands on a single line: `pu fd 10 rt 90 pd`) */
@@ -779,7 +935,9 @@ static int bare_command_arity(const char *name) {
         str_eq_ci(name, "sphere") || str_eq_ci(name, "mode") ||
         str_eq_ci(name, "sky") || str_eq_ci(name, "material") ||
         str_eq_ci(name, "light") || str_eq_ci(name, "fx") ||
-        str_eq_ci(name, "play") || str_eq_ci(name, "look_at") ||
+        str_eq_ci(name, "play") || str_eq_ci(name, "synth") ||
+        str_eq_ci(name, "tone") || str_eq_ci(name, "text") ||
+        str_eq_ci(name, "label") || str_eq_ci(name, "look_at") ||
         str_eq_ci(name, "sprite") || str_eq_ci(name, "billboard") ||
         str_eq_ci(name, "model") || str_eq_ci(name, "anchor") ||
         str_eq_ci(name, "export_mesh") || str_eq_ci(name, "plane") ||
@@ -1053,10 +1211,16 @@ static Stmt *parse_stmt(Parser *p) {
         return s;
     }
 
-    /* stop / return */
+    /* stop / return [expr] */
     if (match_ident(p, "stop") || match_ident(p, "return")) {
+        bool is_ret = match_ident(p, "return");
         advance(p);
-        return new_stmt(STMT_STOP, line);
+        Stmt *s = new_stmt(STMT_STOP, line);
+        if (is_ret && p->cur.kind != TOK_NEWLINE && p->cur.kind != TOK_EOF &&
+            p->cur.kind != TOK_RBRACKET && !match_ident(p, "end") && !match_ident(p, "else")) {
+            s->as.ret_expr = parse_expr(p, false);
+        }
+        return s;
     }
 
     if (p->cur.kind != TOK_IDENT) {
@@ -1141,6 +1305,7 @@ static Stmt *parse_stmt(Parser *p) {
     /* Command or procedure call */
     Stmt *s = new_stmt(STMT_CMD, line);
     strcpy(s->as.cmd_stmt.name, name);
+    s->as.cmd_stmt.cmd_id = resolve_builtin_cmd_id(name);
     if (p->cur.kind == TOK_LPAREN && !p->cur.space_before) {
         advance(p);
         parse_call_args(p, &s->as.cmd_stmt.args, &s->as.cmd_stmt.arg_count);

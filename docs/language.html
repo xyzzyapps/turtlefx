@@ -224,28 +224,33 @@ camera(pos: [0, 4, 12], look: [0, 1.5, 0], fov: 48)</code></pre>
             <tbody>
               <tr>
                 <td><strong>Waves &amp; Angles</strong></td>
-                <td><code>sin(x)</code> <code>cos(x)</code> <code>tan(x)</code><br><code>dsin(deg)</code> <code>dcos(deg)</code><br><code>rad(deg)</code> <code>deg(rad)</code></td>
-                <td><code>sin</code>/<code>cos</code> take radians (awesome for <code>sin(time * 3)</code> wobbles). <code>dsin</code>/<code>dcos</code> take degrees (awesome for steering at <code>angle</code> degrees!). <code>rad</code>/<code>deg</code> convert between them.</td>
+                <td><code>sin(x)</code> <code>cos(x)</code> <code>tan(x)</code><br><code>asin(x)</code> <code>acos(x)</code> <code>atan(x)</code> <code>atan2(y, x)</code><br><code>dsin(deg)</code> <code>dcos(deg)</code> <code>datan2(y, x)</code><br><code>rad(deg)</code> <code>deg(rad)</code></td>
+                <td><code>sin</code>/<code>cos</code>/<code>atan2</code> use radians; <code>dsin</code>/<code>dcos</code>/<code>datan2</code> use degrees; <code>rad</code>/<code>deg</code> convert between them.</td>
               </tr>
               <tr>
-                <td><strong>Numbers</strong></td>
-                <td><code>abs(x)</code> <code>sqrt(x)</code> <code>pow(a, b)</code><br><code>floor(x)</code> <code>ceil(x)</code> <code>fract(x)</code></td>
-                <td><code>abs</code> = distance without minus sign; <code>sqrt</code> = square root; <code>pow</code> = exponent; <code>floor</code>/<code>ceil</code> = round down/up; <code>fract</code> = decimal part only.</td>
+                <td><strong>Numbers &amp; Strings</strong></td>
+                <td><code>abs(x)</code> <code>sign(x)</code> <code>round(x)</code> <code>mod(a, b)</code><br><code>sqrt(x)</code> <code>pow(a, b)</code> <code>floor(x)</code> <code>ceil(x)</code> <code>fract(x)</code><br><code>len(v)</code> <code>str(v)</code> <code>fmt(x, decimals)</code></td>
+                <td>Standard math plus Euclidean positive <code>mod</code>, list/string length <code>len</code>, value-to-string <code>str</code>, fixed-decimal formatting <code>fmt(score, 2)</code>, and <code>"Text: " + val</code> concatenation.</td>
+              </tr>
+              <tr>
+                <td><strong>Vectors &amp; Procedural Noise</strong></td>
+                <td><code>vdot(a, b)</code> <code>vcross(a, b)</code><br><code>vnorm(v)</code> <code>vlen(v)</code><br><code>noise(x, [y, [z]])</code><br><code>fbm(x, [y, [z]], octaves: 4)</code></td>
+                <td>Lists support component-wise <code>+ - * /</code>, dot/cross product, normalization, length, and deterministic 1D/2D/3D value <code>noise</code> &amp; multi-octave <code>fbm</code> (`0.0`–`1.0`, matching GPU shaders!).</td>
               </tr>
               <tr>
                 <td><strong>Game Helpers</strong></td>
-                <td><code>min(a, b)</code> <code>max(a, b)</code><br><code>clamp(x, lo, hi)</code><br><code>lerp(a, b, t)</code> / <code>mix(a, b, t)</code><br><code>rand()</code></td>
-                <td><code>clamp</code> keeps a ship inside screen walls; <code>lerp</code>/<code>mix</code> blends smoothly from <code>a</code> to <code>b</code>; <code>rand()</code> returns a random decimal from <code>0.0</code> to <code>1.0</code>.</td>
+                <td><code>min(a, b)</code> <code>max(a, b)</code> <code>clamp(x, lo, hi)</code><br><code>lerp(a, b, t)</code> / <code>mix(a, b, t)</code><br><code>smoothstep(e0, e1, x)</code> <code>rand()</code></td>
+                <td><code>clamp</code> keeps values inside bounds; <code>lerp</code> blends numbers or vectors; <code>smoothstep</code> eases S-curves; <code>rand()</code> returns a deterministic `0.0`–`1.0` float.</td>
               </tr>
               <tr>
                 <td><strong>Colors</strong></td>
-                <td><code>hsl(hue, sat, light)</code><br><code>rgb(r, g, b)</code></td>
+                <td><code>hsl(hue, sat, light)</code><br><code>rgb(r, g, b, [a])</code></td>
                 <td><code>hsl</code> picks rainbow colors using a 0–360° color wheel (<code>sat</code> &amp; <code>light</code> work as <code>0..1</code> or <code>0..100%</code>). <code>rgb</code> takes <code>0..1</code> or <code>0..255</code>.</td>
               </tr>
               <tr>
-                <td><strong>Controls</strong></td>
-                <td><code>key("name")</code><br><code>key_pressed("name")</code><br><code>mouse_x()</code> <code>mouse_y()</code></td>
-                <td><code>key</code> is true while held down; <code>key_pressed</code> fires once on tap. Supported names: <code>"left"</code>/<code>"a"</code>, <code>"right"</code>/<code>"d"</code>, <code>"up"</code>/<code>"w"</code>, <code>"down"</code>/<code>"s"</code>, <code>"space"</code>, <code>"enter"</code>, <code>"shift"</code>, <code>"a"</code>–<code>"z"</code>, <code>"0"</code>–<code>"9"</code>.</td>
+                <td><strong>Keyboard &amp; Mouse</strong></td>
+                <td><code>key("name")</code> <code>key_pressed("name")</code><br><code>mouse_x()</code> <code>mouse_y()</code> <code>mouse_pos()</code> <code>mouse_raw()</code><br><code>mouse_down([btn])</code> <code>mouse_pressed([btn])</code><br><code>mouse_wheel()</code> <code>mouse_ray()</code> <code>cam_pos()</code></td>
+                <td><code>mouse_x()</code>/<code>mouse_y()</code>/<code>mouse_pos()</code> automatically unproject into your active 2D/Retro world &amp; camera! In 3D, <code>raycast_hit(cam_pos(), mouse_ray())</code> picks the exact 3D point under the cursor.</td>
               </tr>
             </tbody>
           </table>
@@ -261,10 +266,8 @@ ship_x = clamp(ship_x, 16, 304)
 ; Smoothly cycle rainbow color over time
 color hsl((time * 80) % 360, 100%, 60%)
 
-; Draw a glowing dot wherever the mouse is (in 2D centered coords)
-let mx = mouse_x() - width * 0.5
-let my = height * 0.5 - mouse_y()
-at mx my [ dot 8 + sin(time * 6) * 3 ]</code></pre>
+; Draw a glowing dot wherever the mouse is (automatically unprojected into 2D/Retro camera coords!)
+at mouse_x() mouse_y() [ dot 8 + sin(time * 6) * 3 ]</code></pre>
         </div>
       </section>
 
@@ -305,10 +308,9 @@ while r &lt; 80 [
 ]</code></pre>
         </div>
 
-        <h3>Teaching New Commands: <code>to ... end</code> &amp; <code>stop</code></h3>
+        <h3>Teaching New Commands &amp; Functions: <code>to ... end</code>, <code>stop</code> &amp; <code>return expr</code></h3>
         <p>
-          Wrap any pattern inside <code>to name(inputs) ... end</code> to invent your own Logo command!
-          A command can even <strong>call itself</strong> (recursion) to grow fractals and trees — just add an <code>if ... [ stop ]</code> (or <code>return</code>) so it knows when to stop!
+          Wrap any pattern inside <code>to name(inputs) ... end</code> to invent your own Logo command — or use <code>return expr</code> to return a number, string, or vector and call <code>name(...)</code> directly inside math expressions!
         </p>
         <div class="code-box">
           <div class="code-title">Example: Custom Command + Fractal Tree Recursion <button class="copy-btn">Copy</button></div>
@@ -428,7 +430,11 @@ end</code></pre>
               <tr><td><code>pu</code> (<code>penup</code>) / <code>pd</code> (<code>pendown</code>)</td><td>Lift the pen to move silently, or put it back down to draw.</td></tr>
               <tr><td><code>home</code></td><td>Snap the turtle back to <code>(0, 0)</code> facing straight up (<code>0°</code>).</td></tr>
               <tr><td><code>dot 8</code> / <code>circle 8</code></td><td>Stamp a filled circle of radius 8 right under the turtle.</td></tr>
-              <tr><td><code>rect 20 10</code></td><td>Stamp a 20×10 rectangle rotated to match the turtle's angle.</td></tr>
+              <tr><td><code>rect(20, 10, round: 0)</code></td><td>Stamp a 20×10 rectangle rotated with the turtle, with optional smooth <code>round:</code> corner bevel radius.</td></tr>
+              <tr><td><code>text("HI", size: 18, align: center, screen: false)</code></td><td>Draw crisp on-canvas or screen-space HUD text (`label` alias) inheriting retro pixelation, palettes, CRT, and bloom.</td></tr>
+              <tr><td><code>camera(pos: [x, y], zoom: 1.0, rot: 0)</code></td><td>Pan, zoom, and rotate the 2D / Retro camera smoothly across SDF shapes, sprites, text, and <code>mouse_pos()</code>!</td></tr>
+              <tr><td><code>domain(repeat:, count:, radial:, radius:, scale:, mirror:) [ ... ]</code></td><td>Single-slot 2D coordinate-space repetition, radial arrays, non-uniform scale, and mirror folding!</td></tr>
+              <tr><td><code>scene_dist</code> / <code>scene_hit</code> / <code>raycast_hit</code></td><td>Exact 2D SDF distance, surface normal, tag-filtered collision, and 2D raycasting in <code>mode 2d</code> &amp; <code>retro</code>!</td></tr>
               <tr><td><code>fill [ ... ]</code></td><td>Trace any outline with <code>fd</code>/<code>bk</code> — TurtleFX fills it solid (even stars &amp; notched spaceships!).</td></tr>
               <tr><td><code>color #hex</code> / <code>pen_width 3</code> (<code>pw</code>)</td><td>Change ink color and stroke thickness.</td></tr>
               <tr><td><code>glow 0.7</code> / <code>blend add</code> (or <code>alpha</code>)</td><td>Add neon aura; <code>blend add</code> makes overlapping strokes glow brighter like lasers.</td></tr>
@@ -973,7 +979,10 @@ spawn 24 firefly [
               <tr><td><code>fx retro(...)</code></td><td><code>w, h, dither: bayer|off, palette: ...</code></td><td>Turns even a <strong>3D world</strong> into chunky Bayer-dithered retro pixel art!</td></tr>
               <tr><td><code>fx fog(...)</code></td><td><code>color: #hex, near: 8, far: 22</code></td><td>Fades distant 3D shapes smoothly into atmospheric mist.</td></tr>
               <tr><td><code>fx vignette(0.35)</code></td><td>Strength <code>0.0</code>–<code>1.0</code></td><td>Gently darkens the corners of the screen like a movie lens.</td></tr>
-              <tr><td><code>fx shader("my.fs", ...)</code></td><td><code>path, amount/p0, speed/p1, scale/p2, mix/p3</code></td><td>Runs your own <strong>custom GLSL 330 fragment shader</strong> on top of the scene — and hot-reloads when you save the <code>.fs</code> file!</td></tr>
+              <tr><td><code>fx resolution(scale: 0.75)</code></td><td><code>scale</code> or <code>(w, h)</code></td><td>Configures internal 2D/3D render target scale or exact pixel dimensions (also <code>mode 3d(scale: 0.75)</code>).</td></tr>
+              <tr><td><code>buffer("id", w, h, clear: true) [ ... ]</code></td><td>Offscreen FBO pass</td><td>Renders an isolated sub-scene (or persistent accumulation canvas when <code>clear: false</code>) usable in <code>sprite("id")</code>, <code>material texture("id")</code>, and <code>fx shader(..., tex: "id")</code> (<code>uChannel1</code>).</td></tr>
+              <tr><td><code>fx shader("my.fs", ...)</code></td><td><code>path/code, p0..p3, tex: "buf"</code></td><td>Runs your own <strong>custom GLSL 330 fragment shader</strong> on top of the scene (with optional named buffer on <code>uChannel1</code>).</td></tr>
+              <tr><td><code>synth(square, 440, ...)</code></td><td><code>wave, freq, dur, vol, slide:, duty:</code></td><td>Zero-asset procedural audio synthesizer (<code>sine</code>, <code>square</code>, <code>saw</code>, <code>triangle</code>, <code>noise</code>; alias <code>tone</code>) — cached 44.1 kHz PCM on Desktop &amp; WebAudio!</td></tr>
               <tr><td><code>play("sfx.wav", ...)</code></td><td><code>path, volume: 0.8, pitch: 1.0</code></td><td>Plays any <code>.wav</code> sound file (auto-loaded &amp; cached on first play).</td></tr>
             </tbody>
           </table>
@@ -1292,12 +1301,12 @@ end</code></pre>
             <tbody>
               <tr><td>2D / Retro shapes per frame</td><td><strong>1,024</strong> segments, dots, rects, or filled triangles</td></tr>
               <tr><td>3D shapes &amp; profiles per frame</td><td><strong>512</strong> 3D primitives/CSG opcodes, <strong>1,024</strong> 2D profile vertices (max <strong>64</strong>/profile), <strong>24</strong> loft sections, <strong>8</strong> triplanar material texture slots</td></tr>
-              <tr><td>Sprites &amp; 3D Models per frame</td><td><strong>128</strong> sprites/billboards (<strong>64</strong> cached textures), <strong>64</strong> model draws (<strong>48</strong> cached models, <strong>16</strong> baked <code>mesh</code> assets)</td></tr>
+              <tr><td>Sprites, Text, Buffers &amp; 3D Models</td><td><strong>128</strong> sprites/billboards, <strong>128</strong> on-canvas <code>text</code> labels, <strong>8</strong> named offscreen <code>buffer</code> FBOs, <strong>64</strong> model draws (<strong>48</strong> cached models, <strong>16</strong> BVH-indexed baked <code>mesh</code> assets)</td></tr>
               <tr><td>Live Actors &amp; Messages</td><td><strong>256</strong> simultaneous actors, <strong>32</strong> actor types, <strong>12</strong> fields/actor, <strong>256</strong> queued messages/wave</td></tr>
               <tr><td>Items inside a single list</td><td><strong>64</strong> numbers (<code>[0]</code> through <code>[63]</code>)</td></tr>
-              <tr><td>Variables / Custom commands</td><td><strong>256</strong> globals, <strong>256</strong> locals, <strong>64</strong> <code>to ... end</code> commands</td></tr>
+              <tr><td>Variables / Custom commands</td><td><strong>256</strong> globals, <strong>256</strong> locals, <strong>64</strong> <code>to ... end</code> commands/functions</td></tr>
               <tr><td>Nesting depth</td><td><strong>64</strong> nested <code>branch</code>/<code>at</code> blocks, <strong>64</strong> recursion levels, <strong>128</strong> corners per <code>fill</code></td></tr>
-              <tr><td>Cached WAV sounds</td><td><strong>32</strong> unique <code>.wav</code> files auto-cached in RAM</td></tr>
+              <tr><td>Cached Audio</td><td><strong>32</strong> cached <code>.wav</code> files + <strong>48</strong> cached procedural <code>synth</code> waveforms</td></tr>
             </tbody>
           </table>
         </div>

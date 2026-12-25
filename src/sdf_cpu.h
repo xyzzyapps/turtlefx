@@ -90,4 +90,32 @@ bool    sdf_mesh_raycast_scene(const SceneIR *s,
                                float *out_t, float out_hit[3], float out_nor[3],
                                int *out_model_idx, int *out_actor);
 
+/* Build in-place 31-node spatial BVH + tight AABB over an indexed triangle mesh */
+void    sdf_build_mesh_bvh(const float *positions, int *indices,
+                           int vert_count, int tri_count,
+                           float out_bmin[3], float out_bmax[3],
+                           MeshBvhNode out_nodes[MESH_BVH_MAX_NODES],
+                           int *out_node_count);
+
+/* Exact 2D CPU SDF Queries (matching FRAG_SCENE_2D: CSG, round_r, domain, tags) */
+float          sdf_scene2d_dist_masked(const SceneIR *s, float x, float y, int mask);
+void           sdf_scene2d_normal_masked(const SceneIR *s, float x, float y, int mask,
+                                         float *nx, float *ny);
+SdfQueryResult sdf_scene2d_query(const SceneIR *s, float x, float y, int mask);
+bool           sdf_scene2d_raycast_masked(const SceneIR *s,
+                                          float ox, float oy,
+                                          float dx, float dy,
+                                          float max_dist, int mask,
+                                          float *out_t,
+                                          float out_hit[2],
+                                          float out_nor[2],
+                                          int *out_tag,
+                                          int *out_actor);
+bool           sdf_group2d_bounding_box(const SceneIR *s, int start, int end,
+                                        float *cx, float *cy, float *hx, float *hy);
+
+/* Deterministic 3D value noise & FBM (exact CPU mirror of shader vnoise3 / fbm3) */
+float   sdf_vnoise3(float x, float y, float z);
+float   sdf_fbm3(float x, float y, float z, int octaves);
+
 #endif /* SDF_CPU_H */

@@ -32,16 +32,26 @@ static const char *BUILTIN_EXAMPLES[] = {
 };
 static const int NUM_EXAMPLES = 9;
 
-/* Simple cached WAV sound bank (lazy-loaded on first play("file.wav")) */
+/* Simple cached WAV sound bank + zero-asset procedural synth bank */
 #define MAX_CACHED_SOUNDS 32
+#define MAX_CACHED_SYNTHS 48
 typedef struct {
     char path[256];
     Sound sound;
     bool loaded;
 } CachedSound;
 
+typedef struct {
+    uint64_t key;
+    Sound sound;
+    bool loaded;
+} CachedSynth;
+
 static CachedSound g_sounds[MAX_CACHED_SOUNDS];
 static int g_sound_count = 0;
+static CachedSynth g_synths[MAX_CACHED_SYNTHS];
+static int g_synth_count = 0;
+static int g_synth_ring = 0;
 
 static void host_play_sound(const char *path, float volume, float pitch) {
     if (!path || !path[0] || !IsAudioDeviceReady()) return;
@@ -69,12 +79,119 @@ static void host_play_sound(const char *path, float volume, float pitch) {
     }
 }
 
+static void host_play_synth(int wave, float freq, float slide, float dur, float vol, float duty) {
+    if (!IsAudioDeviceReady()) return;
+    if (wave < 0) wave = 0;
+    if (wave > 4) wave = 4;
+    freq = fminf(fmaxf(freq, 20.0f), 12000.0f);
+    slide = fminf(fmaxf(slide, -8000.0f), 8000.0f);
+    dur = fminf(fmaxf(dur, 0.015f), 2.5f);
+    vol = fminf(fmaxf(vol, 0.0f), 1.0f);
+    duty = fminf(fmaxf(duty, 0.05f), 0.95f);
+    if (vol <= 0.001f) return;
+
+    /* Quantize synthesis parameters into a 64-bit cache key (0 allocations on repeat triggers!) */
+    uint64_t fq = (uint64_t)(int)(freq * 2.0f + 0.5f);
+    uint64_t sq = (uint64_t)(int)((slide + 10000.0f) * 2.0f + 0.5f);
+    uint64_t dq = (uint64_t)(int)(dur * 200.0f + 0.5f);
+    uint64_t uq = (uint64_t)(int)(duty * 100.0f + 0.5f);
+    uint64_t key = ((uint64_t)wave << 56) ^ (fq << 38) ^ (sq << 20) ^ (dq << 8) ^ uq;
+
+    for (int i = 0; i < g_synth_count; i++) {
+        if (g_synths[i].loaded && g_synths[i].key == key) {
+            SetSoundVolume(g_synths[i].sound, vol);
+            PlaySound(g_synths[i].sound);
+            return;
+        }
+    }
+
+    const int sample_rate = 44100;
+    int frames = (int)(dur * (float)sample_rate);
+    if (frames < 256) frames = 256;
+    short *pcm = (short *)malloc((size_t)frames * sizeof(short));
+    if (!pcm) return;
+
+    float phase = 0.0f;
+    uint32_t lfsr = 0xACE1u;
+    float noise_acc = 0.0f;
+    float noise_val = 0.5f;
+    int attack_samples = sample_rate * 3 / 1000; /* 3 ms click-free attack */
+    if (attack_samples < 1) attack_samples = 1;
+
+    for (int i = 0; i < frames; i++) {
+        float t_norm = (float)i / (float)frames;
+        float cur_f = fmaxf(20.0f, freq + slide * t_norm);
+        float dt_p = cur_f / (float)sample_rate;
+        phase += dt_p;
+        phase -= floorf(phase);
+
+        float s = 0.0f;
+        if (wave == 0) {
+            s = sinf(phase * 6.2831853f);
+        } else if (wave == 1) {
+            s = (phase < duty) ? 0.82f : -0.82f;
+        } else if (wave == 2) {
+            s = 2.0f * phase - 1.0f;
+        } else if (wave == 3) {
+            s = 1.0f - 4.0f * fabsf(phase - 0.5f);
+        } else {
+            noise_acc += cur_f / 2400.0f;
+            while (noise_acc >= 1.0f) {
+                noise_acc -= 1.0f;
+                uint32_t bit = ((lfsr >> 0) ^ (lfsr >> 2) ^ (lfsr >> 3) ^ (lfsr >> 5)) & 1u;
+                lfsr = (lfsr >> 1) | (bit << 15);
+                noise_val = ((float)(lfsr & 0xFFFFu) / 32767.5f) - 1.0f;
+            }
+            s = noise_val;
+        }
+
+        float env = powf(fmaxf(1.0f - t_norm, 0.0f), 0.65f);
+        if (i < attack_samples) env *= (float)i / (float)attack_samples;
+        int iv = (int)(s * env * 28000.0f);
+        if (iv >  32767) iv =  32767;
+        if (iv < -32767) iv = -32767;
+        pcm[i] = (short)iv;
+    }
+
+    Wave wv = {0};
+    wv.frameCount = (unsigned int)frames;
+    wv.sampleRate = (unsigned int)sample_rate;
+    wv.sampleSize = 16;
+    wv.channels   = 1;
+    wv.data       = pcm;
+
+    int slot_idx = 0;
+    if (g_synth_count < MAX_CACHED_SYNTHS) {
+        slot_idx = g_synth_count++;
+    } else {
+        slot_idx = g_synth_ring;
+        g_synth_ring = (g_synth_ring + 1) % MAX_CACHED_SYNTHS;
+        if (g_synths[slot_idx].loaded) {
+            UnloadSound(g_synths[slot_idx].sound);
+            g_synths[slot_idx].loaded = false;
+        }
+    }
+    g_synths[slot_idx].sound = LoadSoundFromWave(wv);
+    g_synths[slot_idx].key = key;
+    g_synths[slot_idx].loaded = (g_synths[slot_idx].sound.frameCount > 0);
+    UnloadWave(wv); /* Frees pcm */
+
+    if (g_synths[slot_idx].loaded) {
+        SetSoundVolume(g_synths[slot_idx].sound, vol);
+        PlaySound(g_synths[slot_idx].sound);
+    }
+}
+
 #ifndef __EMSCRIPTEN__
 static void host_unload_sounds(void) {
     for (int i = 0; i < g_sound_count; i++) {
         if (g_sounds[i].loaded) UnloadSound(g_sounds[i].sound);
     }
     g_sound_count = 0;
+    for (int i = 0; i < g_synth_count; i++) {
+        if (g_synths[i].loaded) UnloadSound(g_synths[i].sound);
+    }
+    g_synth_count = 0;
 }
 #endif
 
@@ -109,6 +226,22 @@ static bool host_is_key_pressed(const char *name) {
     if (!g_input_enabled) return false;
     int k = map_key_name(name);
     return k ? IsKeyPressed(k) : false;
+}
+
+static int map_mouse_btn(int button) {
+    if (button == 1) return MOUSE_BUTTON_RIGHT;
+    if (button == 2) return MOUSE_BUTTON_MIDDLE;
+    return MOUSE_BUTTON_LEFT;
+}
+
+static bool host_is_mouse_down(int button) {
+    if (!g_input_enabled) return false;
+    return IsMouseButtonDown(map_mouse_btn(button));
+}
+
+static bool host_is_mouse_pressed(int button) {
+    if (!g_input_enabled) return false;
+    return IsMouseButtonPressed(map_mouse_btn(button));
 }
 
 static char *read_entire_file(const char *path) {
@@ -334,11 +467,15 @@ static void build_debug_scene_slice(const SceneIR *full, SceneIR *out, double st
     out->prim3d_count = 0;
     out->sprite_count = 0;
     out->model_count  = 0;
+    out->text_count   = 0;
 
+    int open_groups_2d = 0;
     for (int i = 0; i < full->prim2d_count; i++) {
         Prim2D p = full->prims2d[i];
         if (p.draw_seq > active_seq) continue;
         bool is_ctrl2d = (p.op_type == OP3D_GROUP_PUSH || p.op_type == OP3D_GROUP_POP || p.op_type == OP3D_SHELL);
+        if (p.op_type == OP3D_GROUP_PUSH) { p.x1 = 0.0f; open_groups_2d++; }
+        else if (p.op_type == OP3D_GROUP_POP && open_groups_2d > 0) open_groups_2d--;
         if (!is_ctrl2d && p.draw_seq == active_seq) {
             cur->valid = true;
             cur->is_3d = false;
@@ -374,6 +511,13 @@ static void build_debug_scene_slice(const SceneIR *full, SceneIR *out, double st
             }
         }
         out->prims2d[out->prim2d_count++] = p;
+    }
+    while (open_groups_2d > 0 && out->prim2d_count < SCENE_MAX_2D_PRIMS) {
+        Prim2D pop_op = {0};
+        pop_op.type = OP3D_UNION;
+        pop_op.op_type = OP3D_GROUP_POP;
+        out->prims2d[out->prim2d_count++] = pop_op;
+        open_groups_2d--;
     }
 
     int open_groups_3d = 0;
@@ -490,6 +634,20 @@ static void build_debug_scene_slice(const SceneIR *full, SceneIR *out, double st
         }
         out->sprites[out->sprite_count++] = sp;
     }
+
+    for (int i = 0; i < full->text_count; i++) {
+        PrimText pt = full->texts[i];
+        if (pt.draw_seq > active_seq) continue;
+        if (pt.draw_seq == active_seq) {
+            cur->valid = true;
+            cur->is_3d = (!pt.screen_space && full->mode == RENDER_MODE_3D);
+            cur->actor_id = pt.actor_id;
+            format_actor_tag(pt.actor_id, pt.actor_name, cur->actor_tag);
+            cur->x = pt.x; cur->y = pt.y; cur->z = pt.z;
+            snprintf(cur->label, sizeof(cur->label), "TEXT \"%.48s\"", pt.text);
+        }
+        out->texts[out->text_count++] = pt;
+    }
 }
 
 static bool debug_project_point(const SceneIR *full, float x, float y, float z,
@@ -506,12 +664,28 @@ static bool debug_project_point(const SceneIR *full, float x, float y, float z,
         *out_sy = sp.y;
         return (sp.x >= -60 && sp.x <= view_w + 60 && sp.y >= -60 && sp.y <= view_h + 60);
     } else if (full->mode == RENDER_MODE_RETRO) {
-        *out_sx = (x / (float)(full->retro_w > 0 ? full->retro_w : 320)) * (float)view_w;
-        *out_sy = (y / (float)(full->retro_h > 0 ? full->retro_h : 180)) * (float)view_h;
+        float rw = (float)(full->retro_w > 0 ? full->retro_w : 320);
+        float rh = (float)(full->retro_h > 0 ? full->retro_h : 180);
+        float zoom = fmaxf(full->cam2d_zoom, 0.05f);
+        float r = full->cam2d_rot * DEG2RAD;
+        float cs = cosf(r), sn = sinf(r);
+        float cx = full->cam2d_has_pos ? full->cam2d_x : (rw * 0.5f);
+        float cy = full->cam2d_has_pos ? full->cam2d_y : (rh * 0.5f);
+        float dx = x - cx, dy = y - cy;
+        float qx =  dx * cs + dy * sn;
+        float qy = -dx * sn + dy * cs;
+        *out_sx = ((rw * 0.5f + qx * zoom) / rw) * (float)view_w;
+        *out_sy = ((rh * 0.5f + qy * zoom) / rh) * (float)view_h;
         return true;
     } else {
-        *out_sx = (float)view_w * 0.5f + x;
-        *out_sy = (float)view_h * 0.5f - y;
+        float zoom = fmaxf(full->cam2d_zoom, 0.05f);
+        float r = full->cam2d_rot * DEG2RAD;
+        float cs = cosf(r), sn = sinf(r);
+        float dx = x - full->cam2d_x, dy = y - full->cam2d_y;
+        float qx = dx * cs - dy * sn;
+        float qy = dx * sn + dy * cs;
+        *out_sx = (float)view_w * 0.5f + qx * zoom;
+        *out_sy = (float)view_h * 0.5f - qy * zoom;
         return true;
     }
 }
@@ -765,6 +939,16 @@ static bool test_space_down(const char *name) {
 
 static bool test_left_down(const char *name) {
     return name && strcmp(name, "left") == 0;
+}
+
+static int g_test_synth_calls = 0;
+static int g_test_synth_wave = -1;
+static float g_test_synth_freq = 0.0f;
+static void test_synth_spy(int w, float f, float sl, float du, float vo, float dt) {
+    (void)sl; (void)du; (void)vo; (void)dt;
+    g_test_synth_calls++;
+    g_test_synth_wave = w;
+    g_test_synth_freq = f;
 }
 
 /* Headless verification mode: --verify [optional script path] */
@@ -1210,6 +1394,203 @@ static int run_verify_mode(int argc, char **argv) {
             failures++;
         }
         session_free(&c2);
+
+        /* Audit Completeness & New Operators Suite:
+         * - String/symbol == & !=, string '+', escapes, long single-line strings
+         * - User function calls (`return expr`), vector arithmetic, vdot/vcross/vnorm/vlen/smoothstep/noise/fbm
+         * - CPU/GPU `to user_sdf(...)` parity on `custom_sdf`
+         * - 3D `mirror` exact handedness reflection on asymmetric extrude & baked mesh
+         * - 2D `camera`, `rect(round:)`, 2D `domain`, 2D `scene_dist`/`raycast_hit`, mouse unprojection, `text`, `synth`, `buffer`
+         */
+        {
+            g_test_synth_calls = 0;
+            g_test_synth_wave = -1;
+            g_test_synth_freq = 0.0f;
+            LogoHostInput tin = dummy;
+            tin.view_w = 1000;
+            tin.view_h = 500;
+            tin.mouse_x = 750.0f;
+            tin.mouse_y = 125.0f;
+            tin.play_synth = test_synth_spy;
+
+            const char *lang_and_3d_test =
+                "mode 3d\n"
+                "camera(pos: [0, 0, 10], look: [0, 0, 0], fov: 60)\n"
+                "to sq_add(a, b)\n"
+                "  return a * a + b\n"
+                "end\n"
+                "to user_sdf(x, y, z, p0, p1, p2, p3, id)\n"
+                "  if id == 7 [\n"
+                "    return vlen([x, y, z]) - p0\n"
+                "  ]\n"
+                "  return 100\n"
+                "end\n"
+                "; 1. String/symbol equality, concat, escapes, long strings\n"
+                "let eq_diff = (\"attack\" == \"idle\")\n"
+                "let eq_same = (\"attack\" == \"attack\")\n"
+                "let ne_sym  = (idle != attack)\n"
+                "let cat_ok  = ((\"HP: \" + 100) == \"HP: 100\")\n"
+                "let esc_len = len(\"a\\nb\\t\\\"\")\n"
+                "let long_s  = \"0123456789012345678901234567890123456789012345678901234567890123456789_tail\"\n"
+                "let long_ok = (len(long_s) == 75 and long_s == (\"0123456789012345678901234567890123456789012345678901234567890123456789\" + \"_tail\"))\n"
+                "; 2. User fn expression + vector/math/noise built-ins\n"
+                "let fn_res  = sq_add(3, 4)\n"
+                "let vec_op  = ([1, 2, 3] + [4, 5, 6] * 2 == [9, 12, 15])\n"
+                "let dot_res = vdot([1, 2, 3], [4, 5, 6])\n"
+                "let crs_ok  = (vcross([1, 0, 0], [0, 1, 0]) == [0, 0, 1])\n"
+                "let vln_res = vlen([3, 4, 0])\n"
+                "let sm_res  = smoothstep(0, 10, 5)\n"
+                "let mod_res = mod(-3, 10)\n"
+                "let fmt_ok  = (fmt(3.14159, 2) == \"3.14\")\n"
+                "let n_val   = noise(1.3, 2.7, -0.5)\n"
+                "let f_val   = fbm([1.3, 2.7, -0.5], octaves: 4)\n"
+                "; 3. Custom SDF CPU callback parity\n"
+                "at 0 10 0 [ custom_sdf(7, 1.5) ]\n"
+                "let cs_d_in  = scene_dist(0, 10, 0.5)\n"
+                "let cs_d_out = scene_dist(0, 10, 2.5)\n"
+                "; 4. 3D mirror true handedness reflection on asymmetric L-extrude & baked mesh\n"
+                "; Asymmetric profile at x=+3: extends to local x in [0..2] (world x in [3..5]), NOT [-2..0]!\n"
+                "; True mirror across X=0 must reflect world x=[3..5] to world x=[-5..-3] (NOT [-3..-1] from 180-deg rotation!)\n"
+                "mirror(\"x\") [\n"
+                "  at 3 0 0 [\n"
+                "    extrude(1.0) [ pt(0, -0.5) pt(2.0, -0.5) pt(2.0, 0.5) pt(0, 0.5) ]\n"
+                "  ]\n"
+                "]\n"
+                "mesh(\"asym_l\", res: 24) [\n"
+                "  at 1.0 0 0 [ box(2.0, 1.0, 1.0) ]\n"
+                "]\n"
+                "mirror(\"x\") [\n"
+                "  at 3 4 0 [ model(\"asym_l\", scale: 1.0) ]\n"
+                "]\n"
+                "let mir_orig_in  = scene_dist(4.2, 0, 0)\n"
+                "let mir_refl_in  = scene_dist(-4.2, 0, 0)\n"
+                "let mir_rot_bug  = scene_dist(-1.8, 0, 0)\n"
+                "let mir_mesh_hit = mesh_raycast([-4.2, 4.0, 4.0], [0, 0, -1], max_dist: 10)\n"
+                "let mir_mesh_bug = mesh_raycast([-1.8, 4.0, 4.0], [0, 0, -1], max_dist: 10)\n"
+                "let mray = mouse_ray()\n"
+                "let cpos = cam_pos()\n"
+                "synth(saw, 660, slide: -220, dur: 0.12, vol: 0.4)\n";
+
+            ScriptSession ls = {0};
+            if (session_load_source(&ls, "audit_3d_unit.logo", lang_and_3d_test, tin)) {
+                double eq_diff = 1, eq_same = 0, ne_sym = 0, cat_ok = 0, esc_len = 0, long_ok = 0;
+                double fn_res = 0, vec_op = 0, dot_res = 0, crs_ok = 0, vln_res = 0, sm_res = 0, mod_res = 0, fmt_ok = 0;
+                double n_val = -1, f_val = -1, cs_d_in = 1, cs_d_out = -1;
+                double mir_orig_in = 1, mir_refl_in = 1, mir_rot_bug = -1;
+                float mhit_t = -1.0f, mbug_t = 1.0f, mray_z = 0.0f, cpos_z = 0.0f;
+                for (int g = 0; g < ls.vm->global_count; g++) {
+                    const char *nm = ls.vm->globals[g].name;
+                    LogoVal v = ls.vm->globals[g].val;
+                    if (strcmp(nm, "eq_diff") == 0) eq_diff = v.num;
+                    else if (strcmp(nm, "eq_same") == 0) eq_same = v.num;
+                    else if (strcmp(nm, "ne_sym") == 0)  ne_sym = v.num;
+                    else if (strcmp(nm, "cat_ok") == 0)  cat_ok = v.num;
+                    else if (strcmp(nm, "esc_len") == 0) esc_len = v.num;
+                    else if (strcmp(nm, "long_ok") == 0) long_ok = v.num;
+                    else if (strcmp(nm, "fn_res") == 0)  fn_res = v.num;
+                    else if (strcmp(nm, "vec_op") == 0)  vec_op = v.num;
+                    else if (strcmp(nm, "dot_res") == 0) dot_res = v.num;
+                    else if (strcmp(nm, "crs_ok") == 0)  crs_ok = v.num;
+                    else if (strcmp(nm, "vln_res") == 0) vln_res = v.num;
+                    else if (strcmp(nm, "sm_res") == 0)  sm_res = v.num;
+                    else if (strcmp(nm, "mod_res") == 0) mod_res = v.num;
+                    else if (strcmp(nm, "fmt_ok") == 0)  fmt_ok = v.num;
+                    else if (strcmp(nm, "n_val") == 0)   n_val = v.num;
+                    else if (strcmp(nm, "f_val") == 0)   f_val = v.num;
+                    else if (strcmp(nm, "cs_d_in") == 0) cs_d_in = v.num;
+                    else if (strcmp(nm, "cs_d_out") == 0) cs_d_out = v.num;
+                    else if (strcmp(nm, "mir_orig_in") == 0) mir_orig_in = v.num;
+                    else if (strcmp(nm, "mir_refl_in") == 0) mir_refl_in = v.num;
+                    else if (strcmp(nm, "mir_rot_bug") == 0) mir_rot_bug = v.num;
+                    else if (strcmp(nm, "mir_mesh_hit") == 0) mhit_t = v.vec[3];
+                    else if (strcmp(nm, "mir_mesh_bug") == 0) mbug_t = v.vec[3];
+                    else if (strcmp(nm, "mray") == 0) mray_z = v.vec[2];
+                    else if (strcmp(nm, "cpos") == 0) cpos_z = v.vec[2];
+                }
+                bool lang_ok = (eq_diff == 0.0 && eq_same == 1.0 && ne_sym == 1.0 && cat_ok == 1.0 &&
+                                esc_len == 5.0 && long_ok == 1.0 && fn_res == 13.0 && vec_op == 1.0 &&
+                                dot_res == 32.0 && crs_ok == 1.0 && fabs(vln_res - 5.0) < 1e-5 &&
+                                fabs(sm_res - 0.5) < 1e-5 && mod_res == 7.0 && fmt_ok == 1.0 &&
+                                n_val >= 0.0 && n_val <= 1.0 && f_val >= 0.0 && f_val <= 1.0);
+                bool cs_ok   = (fabs(cs_d_in - (-1.0)) < 0.02 && fabs(cs_d_out - 1.0) < 0.02);
+                bool mir_ok  = (mir_orig_in < -0.3 && mir_refl_in < -0.3 && mir_rot_bug > 0.9 &&
+                                mhit_t > 3.2f && mhit_t < 4.0f && mbug_t < 0.0f);
+                bool io_ok   = (mray_z < -0.7f && fabsf(cpos_z - 10.0f) < 1e-4f &&
+                                g_test_synth_calls == 1 && g_test_synth_wave == 2 && fabsf(g_test_synth_freq - 660.0f) < 0.5f);
+                if (lang_ok && cs_ok && mir_ok && io_ok) {
+                    printf("[PASS] Language, Mirror & UserSDF Suite | str ==/+/esc, return expr, vec/noise, user_sdf, 3D mirror(t=%.2f), synth\n",
+                           mhit_t);
+                } else {
+                    printf("[FAIL] Language, Mirror & UserSDF Suite | lang=%d cs=%d(%.2f,%.2f) mir=%d(%.2f,%.2f,%.2f,m=%.2f/%.2f) io=%d\n",
+                           lang_ok, cs_ok, cs_d_in, cs_d_out, mir_ok, mir_orig_in, mir_refl_in, mir_rot_bug, mhit_t, mbug_t, io_ok);
+                    failures++;
+                }
+            } else {
+                printf("[FAIL] Audit 3D unit script: %s\n", ls.load_err);
+                failures++;
+            }
+            session_free(&ls);
+
+            /* 2D Camera, Rounded Rect, 2D Domain, 2D Queries, Text & Offscreen Buffer Suite */
+            const char *suite_2d =
+                "mode 2d\n"
+                "camera(pos: [100, 50], zoom: 2.0, rot: 0)\n"
+                "buffer(\"minimap\", 128, 128, clear: true) [\n"
+                "  clear #102030\n"
+                "  color #38bdf8  circle(32)\n"
+                "  text(\"MAP\", size: 12, align: center)\n"
+                "]\n"
+                "at 0 0 [ tag 4 [ rect(80, 60, round: 15) ] ]\n"
+                "at 200 0 [ domain(repeat: [40, 0], count: [3, 0]) [ circle(10) ] ]\n"
+                "at 0 120 [ sprite(\"minimap\", size: 64)  text(\"SCORE: \" + 42, size: 20, align: center) ]\n"
+                "let mx = mouse_x()\n"
+                "let my = mouse_y()\n"
+                "let d_corner_out = scene_dist(39, 29)\n"
+                "let d_center_in  = scene_dist(0, 0)\n"
+                "let d_dom_rep    = scene_dist(240, 0)\n"
+                "let r2_hit       = raycast_hit([-120, 0], [1, 0], 300, mask: 4)\n";
+
+            ScriptSession s2d = {0};
+            if (session_load_source(&s2d, "audit_2d_unit.logo", suite_2d, tin)) {
+                double mx = 0, my = 0, d_out = -1, d_in = 1, d_rep = 1;
+                float r2_t = -1.0f, r2_nx = 0.0f, r2_tag = 0.0f;
+                for (int g = 0; g < s2d.vm->global_count; g++) {
+                    const char *nm = s2d.vm->globals[g].name;
+                    LogoVal v = s2d.vm->globals[g].val;
+                    if (strcmp(nm, "mx") == 0) mx = v.num;
+                    else if (strcmp(nm, "my") == 0) my = v.num;
+                    else if (strcmp(nm, "d_corner_out") == 0) d_out = v.num;
+                    else if (strcmp(nm, "d_center_in") == 0)  d_in = v.num;
+                    else if (strcmp(nm, "d_dom_rep") == 0)    d_rep = v.num;
+                    else if (strcmp(nm, "r2_hit") == 0) {
+                        r2_t = v.vec[3]; r2_nx = v.vec[4]; r2_tag = v.vec[7];
+                    }
+                }
+                /* view=(1000,500), mouse=(750,125) -> sp=(+250,+125), zoom=2 -> q=(+125,+62.5) + cam(100,50) = (225, 112.5)! */
+                bool cam_ok = (fabs(mx - 225.0) < 0.05 && fabs(my - 112.5) < 0.05);
+                /* 80x60 rect (half 40x30) with round:15 has rounded corner outside at (39, 29) (dist > 4.0) while sharp rect would be inside (-1)! */
+                bool sdf2d_ok = (d_out > 4.0 && d_in < -25.0 && d_rep < -8.0 &&
+                                 fabsf(r2_t - 80.0f) < 0.5f && r2_nx < -0.95f && r2_tag == 4.0f);
+                bool buf_txt_ok = (s2d.vm->buffers.count == 1 &&
+                                   s2d.vm->buffers.items[0].rendered_this_frame &&
+                                   s2d.vm->buffers.items[0].scene != NULL &&
+                                   s2d.vm->buffers.items[0].scene->text_count == 1 &&
+                                   s2d.vm->scene.text_count == 1 &&
+                                   strcmp(s2d.vm->scene.texts[0].text, "SCORE: 42") == 0);
+                if (cam_ok && sdf2d_ok && buf_txt_ok) {
+                    printf("[PASS] 2D Cam/Domain/Queries/Buf/Text   | cam_mouse=(%.0f,%.1f), round_rect, 2D ray(t=%.1f), buffer(\"minimap\"), text\n",
+                           mx, my, r2_t);
+                } else {
+                    printf("[FAIL] 2D Cam/Domain/Queries/Buf/Text   | cam=%d(%.1f,%.1f) sdf2d=%d(%.2f,%.2f,%.2f,t=%.2f) buf_txt=%d\n",
+                           cam_ok, mx, my, sdf2d_ok, d_out, d_in, d_rep, r2_t, buf_txt_ok);
+                    failures++;
+                }
+            } else {
+                printf("[FAIL] Audit 2D unit script: %s\n", s2d.load_err);
+                failures++;
+            }
+            session_free(&s2d);
+        }
     }
 
     return failures == 0 ? 0 : 1;
@@ -1389,6 +1770,36 @@ static int run_render_test(void) {
             UnloadImage(img2);
             printf("[RENDERED] 2D CSG showcase -> build/preview_2d_csg.png\n");
             session_free(&s2);
+        }
+
+        /* GPU smoke test for offscreen `buffer(...)`, 2D `camera(...)`, `rect(round:)`, 2D `domain(...)`, and `text(...)` */
+        const char *buf_gpu_demo =
+            "mode 2d\n"
+            "clear #0b1020\n"
+            "camera(pos: [0, 0], zoom: 1.15, rot: 0)\n"
+            "buffer(\"badge\", 128, 128) [\n"
+            "  clear #172554\n"
+            "  color #38bdf8  rect(96, 96, round: 20)\n"
+            "  color #facc15  text(\"BUF\", size: 24, align: center)\n"
+            "]\n"
+            "at -180 0 [ domain(radial: 6, radius: 58) [ color #34d399  rect(26, 26, round: 7) ] ]\n"
+            "at 140 0 [ sprite(\"badge\", size: 130) ]\n"
+            "at 16 16 [ color #f8fafc  text(\"GPU BUFFER + 2D DOMAIN + TEXT\", size: 18, screen: true) ]\n";
+        ScriptSession sb = {0};
+        if (session_load_source(&sb, "preview_buf_2d.logo", buf_gpu_demo, input)) {
+            logo_vm_run_frame(sb.vm, 0.0, 0.016, input);
+            renderer_draw_to(&renderer, &sb.vm->scene, 960, 540, 0.0, &out_rt);
+            Image imgb = LoadImageFromTexture(out_rt.texture);
+            ImageFlipVertical(&imgb);
+            ExportImage(imgb, "build/preview_buf_2d.png");
+            UnloadImage(imgb);
+            if (!renderer.named_buffers[0].initialized || renderer.named_buffers[0].rt.id == 0) {
+                printf("[FAIL] Named GPU offscreen buffer FBO was not created!\n");
+                failures++;
+            } else {
+                printf("[PASS] GPU Offscreen Buffer + 2D Camera/Domain/Text -> build/preview_buf_2d.png\n");
+            }
+            session_free(&sb);
         }
     }
 
@@ -1702,6 +2113,7 @@ static void update_draw_frame(void) {
     g_app.input.view_h = GetScreenHeight();
     g_app.input.mouse_x = (float)GetMouseX();
     g_app.input.mouse_y = (float)GetMouseY();
+    g_app.input.mouse_wheel = g_input_enabled ? GetMouseWheelMove() : 0.0f;
 
     bool reloaded = false;
 #ifndef __EMSCRIPTEN__
@@ -1827,7 +2239,7 @@ static void update_draw_frame(void) {
             DrawRectangleLines(40, 80, g_app.input.view_w - 80, 120, (Color){240, 80, 96, 255});
             DrawText("LOGO SCRIPT ERROR", 60, 98, 22, (Color){255, 130, 140, 255});
             DrawText(g_app.sess.load_err, 60, 132, 18, WHITE);
-            DrawText("Fix the script and save to hot-reload (or press 1-7).", 60, 164, 15, LIGHTGRAY);
+            DrawText("Fix the script and save to hot-reload (or press 1-9).", 60, 164, 15, LIGHTGRAY);
         }
 
         if (g_app.show_hud && g_app.sess.vm) {
@@ -1921,9 +2333,13 @@ int main(int argc, char **argv) {
     g_app.input = (LogoHostInput){
         .is_key_down = host_is_key_down,
         .is_key_pressed = host_is_key_pressed,
+        .is_mouse_down = host_is_mouse_down,
+        .is_mouse_pressed = host_is_mouse_pressed,
         .play_sound = host_play_sound,
+        .play_synth = host_play_synth,
         .mouse_x = 0,
         .mouse_y = 0,
+        .mouse_wheel = 0,
         .view_w = GetScreenWidth(),
         .view_h = GetScreenHeight()
     };

@@ -323,7 +323,8 @@ static CpuHit combine_hit(CpuHit a, CpuHit b, int op, float k) {
     }
 }
 
-static CpuHit sdf_eval_scene(const SceneIR *s, float px, float py, float pz, int mask, bool want_color) {
+static CpuHit sdf_eval_scene_ex(const SceneIR *s, float px, float py, float pz,
+                                int mask, bool want_color, const float *opt_origin_r) {
     CpuHit res = make_empty_hit();
     if (!s || s->prim3d_count <= 0) return res;
 
@@ -369,6 +370,17 @@ static CpuHit sdf_eval_scene(const SceneIR *s, float px, float py, float pz, int
             continue;
         }
 
+        if (opt_origin_r && opt_origin_r[i] > 0.0f) {
+            float dB = len3f(px - pr->px, py - pr->py, pz - pr->pz) - opt_origin_r[i] - pr->smooth_k;
+            if (op == OP3D_UNION || op == OP3D_SMOOTH_UNION) {
+                if (res.d < 1e4f && dB > res.d) continue;
+            } else if ((op == OP3D_CARVE || op == OP3D_SMOOTH_CARVE) && res.d >= 0.0f) {
+                if (dB > 0.0f) continue;
+            } else if (op == OP3D_PAINT) {
+                if (dB > 0.0f) continue;
+            }
+        }
+
         /* Right = cross(up, fwd) */
         float rx = pr->uy * pr->fz - pr->uz * pr->fy;
         float ry = pr->uz * pr->fx - pr->ux * pr->fz;
@@ -382,8 +394,9 @@ static CpuHit sdf_eval_scene(const SceneIR *s, float px, float py, float pz, int
         float lpy = qx * pr->ux + qy * pr->uy + qz * pr->uz;
         float lpz = qx * pr->fx + qy * pr->fy + qz * pr->fz;
 
-        /* General domain(...) coordinate-space operator (exact GPU mirror) */
+        /* General domain(...) coordinate-space operator (exact GPU mirror + mirror handedness bit 8) */
         int mf = (int)(pr->dom_flags + 0.5f);
+        if (mf & 8) lpx = -lpx;
         if (mf & 1) lpx = fabsf(lpx);
         if (mf & 2) lpy = fabsf(lpy);
         if (mf & 4) lpz = fabsf(lpz);
@@ -494,7 +507,13 @@ static CpuHit sdf_eval_scene(const SceneIR *s, float px, float py, float pz, int
                 break;
             }
             case PRIM3D_CUSTOM_SDF:
-                d = len3f(lpx, lpy, lpz) - fmaxf(pr->p0, 0.5f) - pr->round_r;
+                if (s->eval_custom_sdf) {
+                    d = s->eval_custom_sdf(s->custom_sdf_ud, lpx, lpy, lpz,
+                                           pr->p0, pr->p1, pr->p2, pr->p3,
+                                           (int)(pr->custom_id + 0.5f)) - pr->round_r;
+                } else {
+                    d = len3f(lpx, lpy, lpz) - fmaxf(pr->p0, 0.5f) - pr->round_r;
+                }
                 break;
             default:
                 break;
@@ -512,6 +531,10 @@ static CpuHit sdf_eval_scene(const SceneIR *s, float px, float py, float pz, int
         else res = parent;
     }
     return res;
+}
+
+static CpuHit sdf_eval_scene(const SceneIR *s, float px, float py, float pz, int mask, bool want_color) {
+    return sdf_eval_scene_ex(s, px, py, pz, mask, want_color, NULL);
 }
 
 float sdf_scene_dist_masked(const SceneIR *s, float x, float y, float z, int mask) {
@@ -572,12 +595,19 @@ bool sdf_scene_raycast_masked(const SceneIR *s,
     dx /= dlen; dy /= dlen; dz /= dlen;
     if (max_dist <= 0.0f) max_dist = 45.0f;
 
+    float origin_r[SCENE_MAX_3D_PRIMS];
+    int n = s->prim3d_count < SCENE_MAX_3D_PRIMS ? s->prim3d_count : SCENE_MAX_3D_PRIMS;
+    for (int i = 0; i < n; i++) {
+        float orad = 0.0f;
+        origin_r[i] = sdf_prim3d_aabb(s, &s->prims3d[i], NULL, NULL, &orad) ? orad : 0.0f;
+    }
+
     float t = 0.0f;
     for (int i = 0; i < 128; i++) {
         float px = ox + dx * t;
         float py = oy + dy * t;
         float pz = oz + dz * t;
-        CpuHit h = sdf_eval_scene(s, px, py, pz, mask, false);
+        CpuHit h = sdf_eval_scene_ex(s, px, py, pz, mask, false, origin_r);
         if (h.d < 0.002f) {
             if (out_t) *out_t = t;
             if (out_hit) { out_hit[0] = px; out_hit[1] = py; out_hit[2] = pz; }
@@ -924,14 +954,24 @@ void sdf_scene_bounds(const SceneIR *s, float out_min[3], float out_max[3], floa
                 pr->op_type == OP3D_PAINT || pr->type == PRIM3D_PLANE) {
                 continue;
             }
-            float rad = prim3d_bound_radius(s, pr);
-            if (pr->px - rad < bmin[0]) bmin[0] = pr->px - rad;
-            if (pr->py - rad < bmin[1]) bmin[1] = pr->py - rad;
-            if (pr->pz - rad < bmin[2]) bmin[2] = pr->pz - rad;
-            if (pr->px + rad > bmax[0]) bmax[0] = pr->px + rad;
-            if (pr->py + rad > bmax[1]) bmax[1] = pr->py + rad;
-            if (pr->pz + rad > bmax[2]) bmax[2] = pr->pz + rad;
-            any = true;
+            float pmin[3], pmax[3];
+            if (sdf_prim3d_aabb(s, pr, pmin, pmax, NULL)) {
+                float kpad = (pr->op_type == OP3D_SMOOTH_UNION) ? fmaxf(pr->smooth_k, 0.0f) : 0.0f;
+                for (int a = 0; a < 3; a++) {
+                    if (pmin[a] - kpad < bmin[a]) bmin[a] = pmin[a] - kpad;
+                    if (pmax[a] + kpad > bmax[a]) bmax[a] = pmax[a] + kpad;
+                }
+                any = true;
+            } else {
+                float rad = prim3d_bound_radius(s, pr);
+                if (pr->px - rad < bmin[0]) bmin[0] = pr->px - rad;
+                if (pr->py - rad < bmin[1]) bmin[1] = pr->py - rad;
+                if (pr->pz - rad < bmin[2]) bmin[2] = pr->pz - rad;
+                if (pr->px + rad > bmax[0]) bmax[0] = pr->px + rad;
+                if (pr->py + rad > bmax[1]) bmax[1] = pr->py + rad;
+                if (pr->pz + rad > bmax[2]) bmax[2] = pr->pz + rad;
+                any = true;
+            }
         }
     }
 
@@ -1006,15 +1046,55 @@ SdfMesh sdf_mesh_extract(const SceneIR *s, const float bmin[3], const float bmax
     float dy = (bmax[1] - bmin[1]) / (float)res;
     float dz = (bmax[2] - bmin[2]) / (float)res;
 
-    /* 1. Sample SDF on (res+1)^3 grid (mask=0 includes all primitives in scene/block) */
+    float origin_r[SCENE_MAX_3D_PRIMS];
+    int pcount = s->prim3d_count < SCENE_MAX_3D_PRIMS ? s->prim3d_count : SCENE_MAX_3D_PRIMS;
+    bool can_coarse_skip = true;
+    for (int i = 0; i < pcount; i++) {
+        float orad = 0.0f;
+        origin_r[i] = sdf_prim3d_aabb(s, &s->prims3d[i], NULL, NULL, &orad) ? orad : 0.0f;
+        /* Custom SDFs can have non-Lipschitz gradients (>1), so evaluate full grid if present */
+        if (s->prims3d[i].type == PRIM3D_CUSTOM_SDF) can_coarse_skip = false;
+    }
+
+    /* 1. Coarse-to-fine 4x4x4 narrow-band SDF sampling on (res+1)^3 grid */
+    for (size_t gi = 0; gi < grid_n; gi++) vals[gi] = 1e30f;
+
+    if (can_coarse_skip && res >= 16) {
+        float blk_half_diag = 0.5f * len3f(4.0f * dx, 4.0f * dy, 4.0f * dz) * 1.25f + 1e-3f;
+        for (int bz = 0; bz < npts; bz += 4) {
+            int ez = (bz + 4 < npts) ? (bz + 4) : (npts - 1);
+            float cz_w = bmin[2] + 0.5f * (float)(bz + ez) * dz;
+            for (int by = 0; by < npts; by += 4) {
+                int ey = (by + 4 < npts) ? (by + 4) : (npts - 1);
+                float cy_w = bmin[1] + 0.5f * (float)(by + ey) * dy;
+                for (int bx = 0; bx < npts; bx += 4) {
+                    int ex = (bx + 4 < npts) ? (bx + 4) : (npts - 1);
+                    float cx_w = bmin[0] + 0.5f * (float)(bx + ex) * dx;
+                    float dc = sdf_eval_scene_ex(s, cx_w, cy_w, cz_w, 0, false, origin_r).d;
+                    if (fabsf(dc) > blk_half_diag) {
+                        for (int iz = bz; iz <= ez; iz++) {
+                            for (int iy = by; iy <= ey; iy++) {
+                                size_t row = ((size_t)iz * (size_t)npts + (size_t)iy) * (size_t)npts;
+                                for (int ix = bx; ix <= ex; ix++) {
+                                    if (vals[row + (size_t)ix] > 1e29f) vals[row + (size_t)ix] = dc;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     for (int iz = 0; iz < npts; iz++) {
         float z = bmin[2] + (float)iz * dz;
         for (int iy = 0; iy < npts; iy++) {
             float y = bmin[1] + (float)iy * dy;
             size_t row = ((size_t)iz * (size_t)npts + (size_t)iy) * (size_t)npts;
             for (int ix = 0; ix < npts; ix++) {
+                if (vals[row + (size_t)ix] <= 1e29f) continue;
                 float x = bmin[0] + (float)ix * dx;
-                vals[row + (size_t)ix] = sdf_scene_dist_masked(s, x, y, z, 0);
+                vals[row + (size_t)ix] = sdf_eval_scene_ex(s, x, y, z, 0, false, origin_r).d;
             }
         }
     }
@@ -1385,20 +1465,97 @@ typedef struct {
     int tri_count;
     float bmin[3];
     float bmax[3];
+    MeshBvhNode bvh_nodes[MESH_BVH_MAX_NODES];
+    int bvh_node_count;
 } CpuCachedMesh;
 
 static CpuCachedMesh g_cpu_meshes[CPU_MESH_CACHE_MAX];
 static int g_cpu_mesh_count = 0;
 
-static void compute_mesh_aabb(const float *positions, int vert_count, float bmin[3], float bmax[3]) {
-    bmin[0] = bmin[1] = bmin[2] =  1e30f;
-    bmax[0] = bmax[1] = bmax[2] = -1e30f;
-    for (int i = 0; i < vert_count; i++) {
-        for (int k = 0; k < 3; k++) {
-            float v = positions[i * 3 + k];
-            if (v < bmin[k]) bmin[k] = v;
-            if (v > bmax[k]) bmax[k] = v;
+static void build_bvh_rec(const float *positions, int *indices, int vert_count,
+                          int tri_start, int tri_count, int depth,
+                          MeshBvhNode *nodes, int *node_count) {
+    int nid = (*node_count)++;
+    MeshBvhNode *nd = &nodes[nid];
+    nd->bmin[0] = nd->bmin[1] = nd->bmin[2] =  1e30f;
+    nd->bmax[0] = nd->bmax[1] = nd->bmax[2] = -1e30f;
+    nd->left = -1;
+    nd->right = -1;
+    nd->tri_start = tri_start;
+    nd->tri_count = tri_count;
+
+    float cmin[3] = { 1e30f,  1e30f,  1e30f};
+    float cmax[3] = {-1e30f, -1e30f, -1e30f};
+    for (int t = 0; t < tri_count; t++) {
+        int ti = tri_start + t;
+        int i0 = indices[ti * 3 + 0], i1 = indices[ti * 3 + 1], i2 = indices[ti * 3 + 2];
+        if (i0 < 0 || i1 < 0 || i2 < 0 || i0 >= vert_count || i1 >= vert_count || i2 >= vert_count) continue;
+        const float *v0 = &positions[i0 * 3];
+        const float *v1 = &positions[i1 * 3];
+        const float *v2 = &positions[i2 * 3];
+        for (int a = 0; a < 3; a++) {
+            float mn = fminf(v0[a], fminf(v1[a], v2[a]));
+            float mx = fmaxf(v0[a], fmaxf(v1[a], v2[a]));
+            float cn = (v0[a] + v1[a] + v2[a]) * (1.0f / 3.0f);
+            if (mn < nd->bmin[a]) nd->bmin[a] = mn;
+            if (mx > nd->bmax[a]) nd->bmax[a] = mx;
+            if (cn < cmin[a]) cmin[a] = cn;
+            if (cn > cmax[a]) cmax[a] = cn;
         }
+    }
+
+    if (depth >= 4 || tri_count <= 24 || (*node_count + 2) > MESH_BVH_MAX_NODES) {
+        return;
+    }
+
+    float ex = cmax[0] - cmin[0], ey = cmax[1] - cmin[1], ez = cmax[2] - cmin[2];
+    int ax = (ex >= ey && ex >= ez) ? 0 : ((ey >= ez) ? 1 : 2);
+    if (cmax[ax] - cmin[ax] < 1e-5f) return;
+    float split = 0.5f * (cmin[ax] + cmax[ax]);
+
+    /* In-place Hoare partition of triangle index triples around centroid midpoint */
+    int l = tri_start, r = tri_start + tri_count - 1;
+    while (l <= r) {
+        int i0 = indices[l * 3 + 0], i1 = indices[l * 3 + 1], i2 = indices[l * 3 + 2];
+        float cl = (positions[i0 * 3 + ax] + positions[i1 * 3 + ax] + positions[i2 * 3 + ax]) * (1.0f / 3.0f);
+        if (cl < split) {
+            l++;
+        } else {
+            for (int k = 0; k < 3; k++) {
+                int tmp = indices[l * 3 + k];
+                indices[l * 3 + k] = indices[r * 3 + k];
+                indices[r * 3 + k] = tmp;
+            }
+            r--;
+        }
+    }
+
+    int left_cnt = l - tri_start;
+    if (left_cnt <= 0 || left_cnt >= tri_count) {
+        left_cnt = tri_count / 2;
+    }
+
+    nd->left = *node_count;
+    build_bvh_rec(positions, indices, vert_count, tri_start, left_cnt, depth + 1, nodes, node_count);
+    nd->right = *node_count;
+    build_bvh_rec(positions, indices, vert_count, tri_start + left_cnt, tri_count - left_cnt, depth + 1, nodes, node_count);
+}
+
+void sdf_build_mesh_bvh(const float *positions, int *indices,
+                        int vert_count, int tri_count,
+                        float out_bmin[3], float out_bmax[3],
+                        MeshBvhNode out_nodes[MESH_BVH_MAX_NODES],
+                        int *out_node_count) {
+    *out_node_count = 0;
+    if (!positions || !indices || vert_count <= 0 || tri_count <= 0) {
+        out_bmin[0] = out_bmin[1] = out_bmin[2] = 0.0f;
+        out_bmax[0] = out_bmax[1] = out_bmax[2] = 0.0f;
+        return;
+    }
+    build_bvh_rec(positions, indices, vert_count, 0, tri_count, 0, out_nodes, out_node_count);
+    for (int a = 0; a < 3; a++) {
+        out_bmin[a] = out_nodes[0].bmin[a];
+        out_bmax[a] = out_nodes[0].bmax[a];
     }
 }
 
@@ -1455,7 +1612,8 @@ static bool load_cpu_obj(const char *path, CpuCachedMesh *out) {
     out->indices    = idx.data;
     out->vert_count = vcnt;
     out->tri_count  = idx.count / 3;
-    compute_mesh_aabb(out->positions, out->vert_count, out->bmin, out->bmax);
+    sdf_build_mesh_bvh(out->positions, out->indices, out->vert_count, out->tri_count,
+                       out->bmin, out->bmax, out->bvh_nodes, &out->bvh_node_count);
     return true;
 }
 
@@ -1608,7 +1766,8 @@ static bool load_cpu_glb(const char *path, CpuCachedMesh *out) {
     out->indices    = indices;
     out->vert_count = pos_cnt;
     out->tri_count  = idx_cnt / 3;
-    compute_mesh_aabb(out->positions, out->vert_count, out->bmin, out->bmax);
+    sdf_build_mesh_bvh(out->positions, out->indices, out->vert_count, out->tri_count,
+                       out->bmin, out->bmax, out->bvh_nodes, &out->bvh_node_count);
     return true;
 }
 
@@ -1651,22 +1810,13 @@ static bool ray_aabb_hit(float ox, float oy, float oz,
     return tmax >= 0.0f;
 }
 
-/* Exact Moller-Trumbore ray-triangle intersection against indexed triangle soup */
-static bool raycast_triangles_local(const float *positions, const int *indices,
-                                    int vert_count, int tri_count,
-                                    const float *opt_bmin, const float *opt_bmax,
-                                    float ox, float oy, float oz,
-                                    float dx, float dy, float dz,
-                                    float max_t, float *out_t, float out_nor[3]) {
-    if (!positions || !indices || vert_count <= 0 || tri_count <= 0) return false;
-    if (opt_bmin && opt_bmax && !ray_aabb_hit(ox, oy, oz, dx, dy, dz, max_t, opt_bmin, opt_bmax)) {
-        return false;
-    }
-    float best_t = max_t;
-    bool hit = false;
-    float bnx = 0.0f, bny = 1.0f, bnz = 0.0f;
-
-    for (int i = 0; i < tri_count; i++) {
+static void raycast_tri_range(const float *positions, const int *indices,
+                              int vert_count, int tri_start, int tri_count,
+                              float ox, float oy, float oz,
+                              float dx, float dy, float dz,
+                              float *best_t, bool *hit, float best_nor[3]) {
+    for (int t_idx = 0; t_idx < tri_count; t_idx++) {
+        int i = tri_start + t_idx;
         int i0 = indices[i * 3 + 0];
         int i1 = indices[i * 3 + 1];
         int i2 = indices[i * 3 + 2];
@@ -1695,9 +1845,9 @@ static bool raycast_triangles_local(const float *positions, const int *indices,
         if (v < 0.0f || u + v > 1.0f) continue;
 
         float t = (e2x * qx + e2y * qy + e2z * qz) * inv_det;
-        if (t > 1e-4f && t < best_t) {
-            best_t = t;
-            hit = true;
+        if (t > 1e-4f && t < *best_t) {
+            *best_t = t;
+            *hit = true;
             float nx = e1y * e2z - e1z * e2y;
             float ny = e1z * e2x - e1x * e2z;
             float nz = e1x * e2y - e1y * e2x;
@@ -1705,12 +1855,51 @@ static bool raycast_triangles_local(const float *positions, const int *indices,
             if (nl > 1e-8f) { nx /= nl; ny /= nl; nz /= nl; }
             else            { nx = 0.0f; ny = 1.0f; nz = 0.0f; }
             if (nx * dx + ny * dy + nz * dz > 0.0f) { nx = -nx; ny = -ny; nz = -nz; }
-            bnx = nx; bny = ny; bnz = nz;
+            best_nor[0] = nx; best_nor[1] = ny; best_nor[2] = nz;
         }
     }
+}
+
+/* Exact Moller-Trumbore ray-triangle intersection accelerated by 31-node BVH */
+static bool raycast_triangles_local(const float *positions, const int *indices,
+                                    int vert_count, int tri_count,
+                                    const float *opt_bmin, const float *opt_bmax,
+                                    const MeshBvhNode *bvh_nodes, int bvh_node_count,
+                                    float ox, float oy, float oz,
+                                    float dx, float dy, float dz,
+                                    float max_t, float *out_t, float out_nor[3]) {
+    if (!positions || !indices || vert_count <= 0 || tri_count <= 0) return false;
+    if (opt_bmin && opt_bmax && !ray_aabb_hit(ox, oy, oz, dx, dy, dz, max_t, opt_bmin, opt_bmax)) {
+        return false;
+    }
+    float best_t = max_t;
+    bool hit = false;
+    float bnor[3] = {0.0f, 1.0f, 0.0f};
+
+    if (bvh_nodes && bvh_node_count > 0) {
+        int stack[MESH_BVH_MAX_NODES];
+        int sp = 0;
+        stack[sp++] = 0;
+        while (sp > 0) {
+            int nid = stack[--sp];
+            const MeshBvhNode *nd = &bvh_nodes[nid];
+            if (!ray_aabb_hit(ox, oy, oz, dx, dy, dz, best_t, nd->bmin, nd->bmax)) continue;
+            if (nd->left < 0) {
+                raycast_tri_range(positions, indices, vert_count, nd->tri_start, nd->tri_count,
+                                  ox, oy, oz, dx, dy, dz, &best_t, &hit, bnor);
+            } else {
+                if (nd->right >= 0 && sp < MESH_BVH_MAX_NODES) stack[sp++] = nd->right;
+                if (sp < MESH_BVH_MAX_NODES) stack[sp++] = nd->left;
+            }
+        }
+    } else {
+        raycast_tri_range(positions, indices, vert_count, 0, tri_count,
+                          ox, oy, oz, dx, dy, dz, &best_t, &hit, bnor);
+    }
+
     if (hit) {
         *out_t = best_t;
-        out_nor[0] = bnx; out_nor[1] = bny; out_nor[2] = bnz;
+        out_nor[0] = bnor[0]; out_nor[1] = bnor[1]; out_nor[2] = bnor[2];
     }
     return hit;
 }
@@ -1718,7 +1907,8 @@ static bool raycast_triangles_local(const float *positions, const int *indices,
 static bool resolve_mesh_buffers(const SceneIR *s, const char *name_or_path,
                                  const float **out_pos, const int **out_idx,
                                  int *out_vc, int *out_tc,
-                                 const float **out_bmin, const float **out_bmax) {
+                                 const float **out_bmin, const float **out_bmax,
+                                 const MeshBvhNode **out_bvh, int *out_bvh_cnt) {
     if (!name_or_path || !name_or_path[0]) return false;
     if (s && s->baked_meshes) {
         for (int b = 0; b < s->baked_meshes->count; b++) {
@@ -1728,8 +1918,10 @@ static bool resolve_mesh_buffers(const SceneIR *s, const char *name_or_path,
                 *out_idx = a->indices;
                 *out_vc  = a->vert_count;
                 *out_tc  = a->tri_count;
-                *out_bmin = NULL;
-                *out_bmax = NULL;
+                *out_bmin = a->bmin;
+                *out_bmax = a->bmax;
+                *out_bvh  = a->bvh_nodes;
+                *out_bvh_cnt = a->bvh_node_count;
                 return true;
             }
         }
@@ -1742,6 +1934,8 @@ static bool resolve_mesh_buffers(const SceneIR *s, const char *name_or_path,
         *out_tc  = cm->tri_count;
         *out_bmin = cm->bmin;
         *out_bmax = cm->bmax;
+        *out_bvh  = cm->bvh_nodes;
+        *out_bvh_cnt = cm->bvh_node_count;
         return true;
     }
     return false;
@@ -1761,8 +1955,9 @@ bool sdf_mesh_raycast_named(const SceneIR *s, const char *name_or_path,
 
     const float *pos = NULL, *bmin = NULL, *bmax = NULL;
     const int *idx = NULL;
-    int vc = 0, tc = 0;
-    if (!resolve_mesh_buffers(s, name_or_path, &pos, &idx, &vc, &tc, &bmin, &bmax)) {
+    const MeshBvhNode *bvh = NULL;
+    int vc = 0, tc = 0, bvh_cnt = 0;
+    if (!resolve_mesh_buffers(s, name_or_path, &pos, &idx, &vc, &tc, &bmin, &bmax, &bvh, &bvh_cnt)) {
         return false;
     }
 
@@ -1773,7 +1968,7 @@ bool sdf_mesh_raycast_named(const SceneIR *s, const char *name_or_path,
     float loy = (oy - py) / scale;
     float loz = (oz - pz) / scale;
     float local_t = 0.0f, lnor[3] = {0, 1, 0};
-    if (!raycast_triangles_local(pos, idx, vc, tc, bmin, bmax,
+    if (!raycast_triangles_local(pos, idx, vc, tc, bmin, bmax, bvh, bvh_cnt,
                                  lox, loy, loz, dx, dy, dz,
                                  max_dist / scale, &local_t, lnor)) {
         return false;
@@ -1815,16 +2010,18 @@ bool sdf_mesh_raycast_scene(const SceneIR *s,
         float sc = (md->scale > 1e-5f) ? md->scale : 1.0f;
         const float *pos = NULL, *bmin = NULL, *bmax = NULL;
         const int *idx = NULL;
-        int vc = 0, tc = 0;
-        if (!resolve_mesh_buffers(s, md->path, &pos, &idx, &vc, &tc, &bmin, &bmax)) continue;
+        const MeshBvhNode *bvh = NULL;
+        int vc = 0, tc = 0, bvh_cnt = 0;
+        if (!resolve_mesh_buffers(s, md->path, &pos, &idx, &vc, &tc, &bmin, &bmax, &bvh, &bvh_cnt)) continue;
 
-        /* Orthonormal basis matching renderer.c: rgt = normalize(cross(up, fwd)) */
+        /* Orthonormal basis matching renderer.c: rgt = normalize(cross(up, fwd)), negated when mirror_x */
         float rx = md->uy * md->fz - md->uz * md->fy;
         float ry = md->uz * md->fx - md->ux * md->fz;
         float rz = md->ux * md->fy - md->uy * md->fx;
         float rl = len3f(rx, ry, rz);
         if (rl > 1e-6f) { rx /= rl; ry /= rl; rz /= rl; }
         else            { rx = 1.0f; ry = 0.0f; rz = 0.0f; }
+        if (md->mirror_x) { rx = -rx; ry = -ry; rz = -rz; }
 
         float qx = ox - md->px, qy = oy - md->py, qz = oz - md->pz;
         float lox = (qx * rx + qy * ry + qz * rz) / sc;
@@ -1835,7 +2032,7 @@ bool sdf_mesh_raycast_scene(const SceneIR *s,
         float ldz = dx * md->fx + dy * md->fy + dz * md->fz;
 
         float local_t = 0.0f, lnor[3] = {0, 1, 0};
-        if (raycast_triangles_local(pos, idx, vc, tc, bmin, bmax,
+        if (raycast_triangles_local(pos, idx, vc, tc, bmin, bmax, bvh, bvh_cnt,
                                     lox, loy, loz, ldx, ldy, ldz,
                                     best_t / sc, &local_t, lnor)) {
             float wt = local_t * sc;
@@ -1895,4 +2092,322 @@ bool sdf_export_mesh(const SceneIR *s, const char *path, int res,
     bool ok = sdf_export_mesh_data(&m, path);
     sdf_mesh_free(&m);
     return ok;
+}
+
+/* ============================================================================
+ *  Exact 2D CPU SDF Evaluator & Queries (matching FRAG_SCENE_2D + 2D Domain)
+ * ============================================================================ */
+
+static float sd_segment_2d(float px, float py, float ax, float ay, float bx, float by) {
+    float pax = px - ax, pay = py - ay;
+    float bax = bx - ax, bay = by - ay;
+    float denom = bax * bax + bay * bay;
+    float h = (denom > 1e-6f) ? clampf((pax * bax + pay * bay) / denom, 0.0f, 1.0f) : 0.0f;
+    return len2f(pax - bax * h, pay - bay * h);
+}
+
+static float sd_box_2d(float px, float py, float bx, float by) {
+    float dx = fabsf(px) - bx;
+    float dy = fabsf(py) - by;
+    float ox = dx > 0.0f ? dx : 0.0f;
+    float oy = dy > 0.0f ? dy : 0.0f;
+    float m = fmaxf(dx, dy);
+    return len2f(ox, oy) + (m < 0.0f ? m : 0.0f);
+}
+
+static void transform_2d_domain(const Prim2D *pr, float px, float py, float cx, float cy,
+                                float *out_x, float *out_y, float *out_min_sc) {
+    float lx = px - cx;
+    float ly = py - cy;
+    if (pr->dom_flags & 8) lx = -lx;
+    if (pr->dom_flags & 1) lx = fabsf(lx);
+    if (pr->dom_flags & 2) ly = fabsf(ly);
+    if (pr->rep_radial >= 2.0f) {
+        float an = (float)(2.0 * M_PI) / pr->rep_radial;
+        float rlen = len2f(lx, ly);
+        float ang = (rlen > 1e-6f) ? atan2f(ly, lx) : 0.0f;
+        float bn = glsl_modf(ang + 0.5f * an, an) - 0.5f * an;
+        lx = rlen * cosf(bn) - pr->radial_r;
+        ly = rlen * sinf(bn);
+    }
+    lx = repeat_axis(lx, pr->rep_x, pr->rep_cx);
+    ly = repeat_axis(ly, pr->rep_y, pr->rep_cy);
+    float sx = (pr->scale_x > 0.001f) ? pr->scale_x : 1.0f;
+    float sy = (pr->scale_y > 0.001f) ? pr->scale_y : 1.0f;
+    *out_x = cx + lx / sx;
+    *out_y = cy + ly / sy;
+    *out_min_sc = fminf(sx, sy);
+}
+
+static bool prim2d_aabb(const Prim2D *pr, float *cx, float *cy, float *hx, float *hy) {
+    if (!pr || pr->op_type >= OP3D_GROUP_PUSH) return false;
+    if ((pr->rep_x > 0.001f && pr->rep_cx < 0.5f) ||
+        (pr->rep_y > 0.001f && pr->rep_cy < 0.5f)) {
+        return false;
+    }
+    float minx = 0, maxx = 0, miny = 0, maxy = 0;
+    if (pr->type == PRIM2D_SEGMENT) {
+        minx = fminf(pr->x0, pr->x1) - pr->radius;
+        maxx = fmaxf(pr->x0, pr->x1) + pr->radius;
+        miny = fminf(pr->y0, pr->y1) - pr->radius;
+        maxy = fmaxf(pr->y0, pr->y1) + pr->radius;
+    } else if (pr->type == PRIM2D_CIRCLE) {
+        minx = pr->x0 - pr->radius; maxx = pr->x0 + pr->radius;
+        miny = pr->y0 - pr->radius; maxy = pr->y0 + pr->radius;
+    } else if (pr->type == PRIM2D_RECT) {
+        float cs = fabsf(cosf(pr->radius)), sn = fabsf(sinf(pr->radius));
+        float rx = cs * pr->x2 + sn * pr->y2 + pr->round_r;
+        float ry = sn * pr->x2 + cs * pr->y2 + pr->round_r;
+        minx = pr->x0 - rx; maxx = pr->x0 + rx;
+        miny = pr->y0 - ry; maxy = pr->y0 + ry;
+    } else if (pr->type == PRIM2D_TRIANGLE) {
+        minx = fminf(pr->x0, fminf(pr->x1, pr->x2));
+        maxx = fmaxf(pr->x0, fmaxf(pr->x1, pr->x2));
+        miny = fminf(pr->y0, fminf(pr->y1, pr->y2));
+        maxy = fmaxf(pr->y0, fmaxf(pr->y1, pr->y2));
+    } else {
+        return false;
+    }
+
+    float ocx = 0.5f * (minx + maxx);
+    float ocy = 0.5f * (miny + maxy);
+    float ohx = 0.5f * (maxx - minx);
+    float ohy = 0.5f * (maxy - miny);
+
+    float sx = (pr->scale_x > 0.001f) ? pr->scale_x : 1.0f;
+    float sy = (pr->scale_y > 0.001f) ? pr->scale_y : 1.0f;
+    ohx *= sx; ohy *= sy;
+
+    if (pr->rep_x > 0.001f && pr->rep_cx >= 1.0f) ohx += 0.5f * (pr->rep_cx - 1.0f) * pr->rep_x;
+    if (pr->rep_y > 0.001f && pr->rep_cy >= 1.0f) ohy += 0.5f * (pr->rep_cy - 1.0f) * pr->rep_y;
+    if (pr->rep_radial >= 2.0f) {
+        float rr = len2f(ohx + fabsf(pr->radial_r), ohy);
+        ohx = rr; ohy = rr;
+    }
+    if (pr->dom_flags & 1) { ohx += fabsf(ocx); ocx = 0.0f; }
+    if (pr->dom_flags & 2) { ohy += fabsf(ocy); ocy = 0.0f; }
+
+    float glow_pad = (pr->glow > 0.01f) ? ((3.0f + pr->glow * 18.0f) * 5.2f) : 2.0f;
+    *cx = ocx;
+    *cy = ocy;
+    *hx = ohx + glow_pad + pr->smooth_k;
+    *hy = ohy + glow_pad + pr->smooth_k;
+    return true;
+}
+
+bool sdf_group2d_bounding_box(const SceneIR *s, int start, int end,
+                              float *cx, float *cy, float *hx, float *hy) {
+    if (!s || start < 0 || end <= start || end > s->prim2d_count) return false;
+    float bminx = 1e9f, bminy = 1e9f, bmaxx = -1e9f, bmaxy = -1e9f;
+    bool any = false;
+    for (int i = start; i < end; i++) {
+        const Prim2D *pr = &s->prims2d[i];
+        if (pr->op_type >= OP3D_GROUP_PUSH ||
+            pr->op_type == OP3D_CARVE || pr->op_type == OP3D_SMOOTH_CARVE ||
+            pr->op_type == OP3D_PAINT) {
+            continue;
+        }
+        float pcx, pcy, phx, phy;
+        if (!prim2d_aabb(pr, &pcx, &pcy, &phx, &phy)) return false;
+        if (pcx - phx < bminx) bminx = pcx - phx;
+        if (pcy - phy < bminy) bminy = pcy - phy;
+        if (pcx + phx > bmaxx) bmaxx = pcx + phx;
+        if (pcy + phy > bmaxy) bmaxy = pcy + phy;
+        any = true;
+    }
+    if (!any) return false;
+    *cx = 0.5f * (bminx + bmaxx);
+    *cy = 0.5f * (bminy + bmaxy);
+    *hx = 0.5f * (bmaxx - bminx) + 2.0f;
+    *hy = 0.5f * (bmaxy - bminy) + 2.0f;
+    return true;
+}
+
+static CpuHit sdf_eval_scene2d(const SceneIR *s, float px, float py, int mask, bool want_color) {
+    CpuHit res = make_empty_hit();
+    if (!s || s->prim2d_count <= 0) return res;
+
+    CpuHit stk[4];
+    int sp = 0;
+
+    for (int i = 0; i < s->prim2d_count; i++) {
+        const Prim2D *pr = &s->prims2d[i];
+        int op = pr->op_type;
+
+        if (op == OP3D_GROUP_PUSH) {
+            if (sp < 4) {
+                stk[sp++] = res;
+                res = make_empty_hit();
+            }
+            continue;
+        }
+        if (op == OP3D_SHELL) {
+            if (sp > 0 && res.d < 1e4f) {
+                float half_t = fmaxf(pr->radius * 0.5f, 0.25f);
+                res.d = fabsf(res.d + half_t) - half_t;
+            }
+            continue;
+        }
+        if (op == OP3D_GROUP_POP) {
+            if (sp > 0) {
+                CpuHit parent = stk[--sp];
+                if (res.d < 1e4f) res = combine_hit(parent, res, pr->type, pr->smooth_k);
+                else res = parent;
+            }
+            continue;
+        }
+        if (op == OP3D_PAINT && !want_color) continue;
+        if (mask != 0 && (pr->tag & mask) == 0) continue;
+
+        float cx = pr->x0, cy = pr->y0;
+        if (pr->type == PRIM2D_SEGMENT) {
+            cx = 0.5f * (pr->x0 + pr->x1);
+            cy = 0.5f * (pr->y0 + pr->y1);
+        } else if (pr->type == PRIM2D_TRIANGLE) {
+            cx = (pr->x0 + pr->x1 + pr->x2) * (1.0f / 3.0f);
+            cy = (pr->y0 + pr->y1 + pr->y2) * (1.0f / 3.0f);
+        }
+        bool has_dom = (pr->dom_flags != 0 || pr->rep_radial >= 2.0f ||
+                        pr->rep_x > 0.001f || pr->rep_y > 0.001f ||
+                        (pr->scale_x > 0.001f && fabsf(pr->scale_x - 1.0f) > 1e-3f) ||
+                        (pr->scale_y > 0.001f && fabsf(pr->scale_y - 1.0f) > 1e-3f));
+        float qx = px, qy = py, min_sc = 1.0f;
+        if (has_dom) {
+            float ocx = (pr->dom_flags & 3) ? 0.0f : cx;
+            float ocy = (pr->dom_flags & 3) ? 0.0f : cy;
+            transform_2d_domain(pr, px, py, ocx, ocy, &qx, &qy, &min_sc);
+        }
+
+        float d = 1e5f;
+        if (pr->type == PRIM2D_SEGMENT) {
+            d = sd_segment_2d(qx, qy, pr->x0, pr->y0, pr->x1, pr->y1) - pr->radius;
+        } else if (pr->type == PRIM2D_CIRCLE) {
+            d = len2f(qx - pr->x0, qy - pr->y0) - pr->radius;
+        } else if (pr->type == PRIM2D_RECT) {
+            float rx = qx - pr->x0, ry = qy - pr->y0;
+            float cs = cosf(pr->radius), sn = sinf(pr->radius);
+            float lx = rx * cs - ry * sn;
+            float ly = rx * sn + ry * cs;
+            d = sd_box_2d(lx, ly, fmaxf(pr->x2 - pr->round_r, 0.001f), fmaxf(pr->y2 - pr->round_r, 0.001f)) - pr->round_r;
+        } else if (pr->type == PRIM2D_TRIANGLE) {
+            d = sd_triangle_2d(qx, qy, pr->x0, pr->y0, pr->x1, pr->y1, pr->x2, pr->y2);
+        }
+        d *= min_sc;
+
+        CpuHit prim = {d, pr->r, pr->g, pr->b, pr->tag, pr->actor_id};
+        res = combine_hit(res, prim, op, pr->smooth_k);
+    }
+
+    while (sp > 0) {
+        CpuHit parent = stk[--sp];
+        if (res.d < 1e4f) res = combine_hit(parent, res, OP3D_UNION, 0.0f);
+        else res = parent;
+    }
+    return res;
+}
+
+float sdf_scene2d_dist_masked(const SceneIR *s, float x, float y, int mask) {
+    return sdf_eval_scene2d(s, x, y, mask, false).d;
+}
+
+void sdf_scene2d_normal_masked(const SceneIR *s, float x, float y, int mask,
+                               float *nx, float *ny) {
+    const float e = 0.05f;
+    float gx = sdf_scene2d_dist_masked(s, x + e, y, mask) - sdf_scene2d_dist_masked(s, x - e, y, mask);
+    float gy = sdf_scene2d_dist_masked(s, x, y + e, mask) - sdf_scene2d_dist_masked(s, x, y - e, mask);
+    float l = len2f(gx, gy);
+    if (l > 1e-6f) { *nx = gx / l; *ny = gy / l; }
+    else           { *nx = 0.0f;   *ny = 1.0f; }
+}
+
+SdfQueryResult sdf_scene2d_query(const SceneIR *s, float x, float y, int mask) {
+    CpuHit h = sdf_eval_scene2d(s, x, y, mask, true);
+    SdfQueryResult q = {0};
+    q.dist = h.d;
+    q.r = h.r; q.g = h.g; q.b = h.b;
+    q.tag = h.tag;
+    q.actor_id = h.actor_id;
+    sdf_scene2d_normal_masked(s, x, y, mask, &q.nx, &q.ny);
+    q.nz = 0.0f;
+    return q;
+}
+
+bool sdf_scene2d_raycast_masked(const SceneIR *s,
+                                float ox, float oy,
+                                float dx, float dy,
+                                float max_dist, int mask,
+                                float *out_t,
+                                float out_hit[2],
+                                float out_nor[2],
+                                int *out_tag,
+                                int *out_actor) {
+    float dl = len2f(dx, dy);
+    if (dl < 1e-6f || !s || s->prim2d_count <= 0) return false;
+    dx /= dl; dy /= dl;
+    if (max_dist <= 0.0f) max_dist = 2000.0f;
+
+    float t = 0.0f;
+    for (int i = 0; i < 128; i++) {
+        float px = ox + dx * t;
+        float py = oy + dy * t;
+        CpuHit h = sdf_eval_scene2d(s, px, py, mask, false);
+        if (h.d < 0.05f) {
+            if (out_t) *out_t = t;
+            if (out_hit) { out_hit[0] = px; out_hit[1] = py; }
+            if (out_nor) sdf_scene2d_normal_masked(s, px, py, mask, &out_nor[0], &out_nor[1]);
+            if (out_tag) *out_tag = h.tag;
+            if (out_actor) *out_actor = h.actor_id;
+            return true;
+        }
+        t += h.d;
+        if (t > max_dist) break;
+    }
+    return false;
+}
+
+/* ============================================================================
+ *  Deterministic 3D Value Noise & FBM (Exact Mirror of Shader vnoise3 / fbm3)
+ * ============================================================================ */
+
+static float hash31_cpu(float px, float py, float pz) {
+    float x = px * 0.1031f; x -= floorf(x);
+    float y = py * 0.1031f; y -= floorf(y);
+    float z = pz * 0.1031f; z -= floorf(z);
+    float d = x * (y + 33.33f) + y * (z + 33.33f) + z * (x + 33.33f);
+    x += d; y += d; z += d;
+    float r = (x + y) * z;
+    return r - floorf(r);
+}
+
+float sdf_vnoise3(float x, float y, float z) {
+    float ix = floorf(x), iy = floorf(y), iz = floorf(z);
+    float fx = x - ix, fy = y - iy, fz = z - iz;
+    fx = fx * fx * (3.0f - 2.0f * fx);
+    fy = fy * fy * (3.0f - 2.0f * fy);
+    fz = fz * fz * (3.0f - 2.0f * fz);
+    float n000 = hash31_cpu(ix,        iy,        iz);
+    float n100 = hash31_cpu(ix + 1.0f, iy,        iz);
+    float n010 = hash31_cpu(ix,        iy + 1.0f, iz);
+    float n110 = hash31_cpu(ix + 1.0f, iy + 1.0f, iz);
+    float n001 = hash31_cpu(ix,        iy,        iz + 1.0f);
+    float n101 = hash31_cpu(ix + 1.0f, iy,        iz + 1.0f);
+    float n011 = hash31_cpu(ix,        iy + 1.0f, iz + 1.0f);
+    float n111 = hash31_cpu(ix + 1.0f, iy + 1.0f, iz + 1.0f);
+    float nz0 = mixf(mixf(n000, n100, fx), mixf(n010, n110, fx), fy);
+    float nz1 = mixf(mixf(n001, n101, fx), mixf(n011, n111, fx), fy);
+    return mixf(nz0, nz1, fz);
+}
+
+float sdf_fbm3(float x, float y, float z, int octaves) {
+    if (octaves < 1) octaves = 1;
+    if (octaves > 8) octaves = 8;
+    float v = 0.0f, a = 0.55f;
+    for (int k = 0; k < octaves; k++) {
+        v += a * sdf_vnoise3(x, y, z);
+        x = x * 2.13f + 7.1f;
+        y = y * 2.13f + 7.1f;
+        z = z * 2.13f + 7.1f;
+        a *= 0.52f;
+    }
+    return v;
 }
